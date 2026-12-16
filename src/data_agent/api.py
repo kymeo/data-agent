@@ -34,6 +34,7 @@ from data_agent.planner import InternalRunResult, OfflineAnalyticsRunner, RunPla
 from data_agent.privacy import scan_sensitive_leaks
 from data_agent.synthetic_data import SNAPSHOT_CATALOG, build_snapshot
 from data_agent.time_money import HalfOpenInterval, Money, ensure_shanghai_dt
+from data_agent.web_ui import render_web_ui_html
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_ENV_FILE = REPO_ROOT / ".env"
@@ -592,6 +593,11 @@ def _build_conclusion_payload(
     return clean_conclusion, redacted
 
 
+@app.get("/", response_class=HTMLResponse)
+def web_ui_index() -> HTMLResponse:
+    return HTMLResponse(content=render_web_ui_html(), status_code=200)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "version": __version__, "mode": "offline"}
@@ -917,6 +923,12 @@ async def chat_sse(chat_req: ChatRequest, request: Request) -> StreamingResponse
     )
 
 
+def _create_live_runner(llm_cfg: Any) -> Any:
+    """Instantiate LiveModelAnalyticsRunner (seam for unit-testing SSE callback wiring)."""
+    llm_agent = importlib.import_module("data_agent.llm_agent")
+    return llm_agent.LiveModelAnalyticsRunner(config=llm_cfg)
+
+
 async def _stream_live_model(
     *,
     plan: RunPlanInput,
@@ -929,7 +941,7 @@ async def _stream_live_model(
     """Stream real multi-step LiveModelAnalyticsRunner execution over SSE."""
     try:
         env_config = importlib.import_module("data_agent.env_config")
-        llm_agent = importlib.import_module("data_agent.llm_agent")
+        importlib.import_module("data_agent.llm_agent")
     except ImportError:
         yield _format_sse(
             "error",
@@ -962,7 +974,7 @@ async def _stream_live_model(
 
     def _worker() -> None:
         try:
-            runner = llm_agent.LiveModelAnalyticsRunner(config=llm_cfg)
+            runner = _create_live_runner(llm_cfg)
             res = runner.run(plan, event_callback=_on_event)
             loop.call_soon_threadsafe(queue.put_nowait, ("__result__", res))
         except env_config.MissingLLMConfigError:
@@ -1018,15 +1030,6 @@ async def _stream_live_model(
                     "step_id": str(payload.get("step_id") or "st00"),
                     "stage": "model",
                     "message": _sanitize_text(str(payload.get("message") or "")),
-                },
-            )
-        elif ev_type == "model_start":
-            yield _format_sse(
-                "thinking",
-                {
-                    "step_id": str(payload.get("step_id") or "st00"),
-                    "stage": "model",
-                    "message": f"正在调用模型 {payload.get('model') or llm_cfg.model} 进行下一步工具决策…",
                 },
             )
         elif ev_type == "tool_start":

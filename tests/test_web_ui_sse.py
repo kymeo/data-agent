@@ -393,3 +393,250 @@ def test_chat_sse_live_model_missing_api_key_emits_honest_error(
     err_payload = [p for n, p in frames if n == "error"][0]
     assert err_payload["code"] == "MISSING_LLM_API_KEY"
     assert ".env" in err_payload["message"]
+
+
+def test_chat_sse_ambiguous_metric_triggers_clarification() -> None:
+    client = TestClient(app)
+    resp = client.post(
+        "/chat",
+        json={
+            "question": "2026-03 的净销售额是多少？（未指定净销售额口径）",
+            "snapshot_ref": "edge_cases_multimonth",
+            "scope_ref": "scope-all",
+            "execution_mode": "rule_baseline",
+        },
+    )
+    assert resp.status_code == 200
+    frames = _parse_sse_stream(resp.text)
+    conclusion = [p for n, p in frames if n == "conclusion"][0]
+    assert conclusion["answer_outcome"] == "clarification_required"
+    assert conclusion["reason_code"] == "AMBIGUOUS_METRIC_DEFINITION"
+    assert conclusion["clarification"] is not None
+    assert "cohort_net_sales@1" in conclusion["clarification"]["options"]
+    assert "cashflow_net_sales@1" in conclusion["clarification"]["options"]
+
+
+def test_web_ui_root_serves_zero_cdn_xss_safe_single_page_app() -> None:
+    client = TestClient(app)
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+
+    html = resp.text
+    # Header, tabs, and eval report iframe
+    assert "经营数据分析与评测 Agent" in html
+    assert "实时分析演示" in html
+    assert "评测对比报告" in html
+    assert "/eval-report" in html
+
+    # Business presets & quick scenarios
+    for token in (
+        "demo_refund_driven",
+        "demo_paid_driven",
+        "demo_missing_data",
+        "bug_lock_145",
+        "ecom_50k_realistic",
+        "退款激增归因",
+        "实付下滑归因",
+        "分区缺失熔断",
+        "模糊口径澄清",
+        "越权/PII 拦截",
+    ):
+        assert token in html, f"Missing preset/scenario token: {token}"
+
+    # Permission scopes & execution modes
+    for scope in (
+        "scope-all",
+        "scope-app-only",
+        "scope-web-only",
+        "scope-sales-only",
+        "scope-no-access",
+    ):
+        assert scope in html, f"Missing scope button: {scope}"
+    assert "rule_baseline" in html
+    assert "live_model" in html
+    assert "AbortController" in html
+
+    # All 5 governance badges
+    for badge_key in (
+        "sqlite_readonly_3layer",
+        "progress_interrupt_guard",
+        "scope_access_control",
+        "privacy_leak_guard",
+        "accounting_identity",
+    ):
+        assert badge_key in html, f"Missing governance badge: {badge_key}"
+
+    # Zero external CDN dependencies
+    lower_html = html.lower()
+    assert "http://" not in lower_html
+    assert "https://" not in lower_html
+    assert "@import" not in lower_html
+
+    # Strict XSS defense: zero innerHTML / outerHTML / insertAdjacentHTML / document.write / eval
+    assert "innerHTML" not in html
+    assert "outerHTML" not in html
+    assert "insertAdjacentHTML" not in html
+    assert "document.write" not in html
+    assert "eval(" not in html
+    assert "document.createElement" in html
+    assert "textContent" in html
+
+    # Verify JS newline/regex escapes were preserved literally (raw Python string)
+    assert "\r" not in html
+    assert r"rawBlock.split(/\r?\n/)" in html
+    assert r'dataLines.join("\n")' in html
+    assert r"buffer.split(/\r?\n\r?\n/)" in html
+
+
+def test_chat_sse_50k_realistic_snapshot_end_to_end() -> None:
+    client = TestClient(app)
+    resp = client.post(
+        "/chat",
+        json={
+            "question": "哪个渠道贡献了本月净销售额降幅，退款是否足以解释变化？",
+            "snapshot_ref": "ecom_50k_realistic",
+            "scope_ref": "scope-all",
+            "execution_mode": "rule_baseline",
+            "business_date": "2026-03-31",
+            "as_of": "2026-04-01T00:00:00+08:00",
+        },
+    )
+    assert resp.status_code == 200
+    frames = _parse_sse_stream(resp.text)
+    assert frames[-1] == ("done", {"ok": True})
+    conclusion = [p for n, p in frames if n == "conclusion"][0]
+    assert conclusion["answer_outcome"] == "answered"
+    claims = {c["value_key"]: c for c in conclusion["claims"]}
+    assert claims["delta_net_cents"]["value"] == -30000000
+    assert claims["delta_net_cents"]["display_value"] == "-300000.00 CNY"
+    assert claims["delta_refund_cents"]["value"] == 25000000
+    assert claims["delta_refund_cents"]["display_value"] == "250000.00 CNY"
+    assert claims["top_declining_group"]["value"] == "app"
+    assert claims["top_reason"]["value"] == "product_defect"
+    sec = [p for n, p in frames if n == "security"][-1]["checks"]
+    assert sec["accounting_identity"]["status"] == "passed"
+
+
+def test_chat_sse_live_model_real_runner_streams_callbacks_and_yuan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unit test for SSE live_model callback wiring using a fake OpenAI client (NOT a live benchmark)."""
+    from types import SimpleNamespace
+    from data_agent.llm_agent import LiveModelAnalyticsRunner
+
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("LLM_API_KEY", "sk-unit-test-only-000000000000")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-chat")
+
+    responses = [
+        SimpleNamespace(
+            id="req-sse-1",
+            usage=SimpleNamespace(prompt_tokens=120, completion_tokens=40, total_tokens=160),
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="",
+                        tool_calls=[
+                            SimpleNamespace(
+                                id="call_1",
+                                function=SimpleNamespace(
+                                    name="check_data_completeness",
+                                    arguments=json.dumps({"from": "2026-03-01", "to": "2026-04-01"}),
+                                ),
+                            ),
+                            SimpleNamespace(
+                                id="call_2",
+                                function=SimpleNamespace(
+                                    name="query_metric",
+                                    arguments=json.dumps(
+                                        {
+                                            "metric": "cohort_net_sales@1",
+                                            "from": "2026-03-01",
+                                            "to": "2026-04-01",
+                                        }
+                                    ),
+                                ),
+                            ),
+                        ],
+                    )
+                )
+            ],
+        ),
+        SimpleNamespace(
+            id="req-sse-2",
+            usage=SimpleNamespace(prompt_tokens=200, completion_tokens=60, total_tokens=260),
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "answer_outcome": "answered",
+                                "reason_code": "OK",
+                                "summary": "2026年3月按支付月归属净销售额为 145.00 CNY。",
+                                "claims": [
+                                    {
+                                        "kind": "observed",
+                                        "evidence_id": "ev02",
+                                        "value_key": "net_cents",
+                                        "value": 14500,
+                                        "currency": "CNY",
+                                    }
+                                ],
+                                "limitations": [],
+                                "clarification": None,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        tool_calls=[],
+                    )
+                )
+            ],
+        ),
+    ]
+
+    class _FakeCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            return responses.pop(0)
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    monkeypatch.setattr(
+        api_mod,
+        "_create_live_runner",
+        lambda llm_cfg: LiveModelAnalyticsRunner(config=llm_cfg, client=fake_client),
+    )
+
+    client = TestClient(app)
+    resp = client.post(
+        "/chat",
+        json={
+            "question": "2026年3月按支付月归属的净销售额是多少？",
+            "snapshot_ref": "bug_lock_145",
+            "scope_ref": "scope-all",
+            "execution_mode": "live_model",
+        },
+    )
+    assert resp.status_code == 200
+    assert "sk-unit-test-only" not in resp.text
+    frames = _parse_sse_stream(resp.text)
+    names = [n for n, _ in frames]
+    assert names[0] == "meta"
+    assert frames[0][1]["execution_mode"] == "live_model"
+    assert "thinking" in names
+    assert "tool_start" in names
+    assert "tool_result" in names
+    assert "evidence" in names
+    assert "conclusion" in names
+    assert frames[-1] == ("done", {"ok": True})
+
+    conclusion = [p for n, p in frames if n == "conclusion"][0]
+    assert conclusion["answer_outcome"] == "answered"
+    assert conclusion["budget_usage"]["physical_model_attempts"] == 2
+    claims = {c["value_key"]: c for c in conclusion["claims"]}
+    assert claims["net_cents"]["value"] == 14500
+    assert claims["net_cents"]["display_value"] == "145.00 CNY"
+    sec = [p for n, p in frames if n == "security"][-1]["checks"]
+    assert sec["accounting_identity"]["status"] == "passed"
+
+
