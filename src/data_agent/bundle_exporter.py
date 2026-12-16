@@ -197,7 +197,7 @@ def _map_reason_code(internal_reason: str) -> str:
         "timeout": "QUERY_TIMEOUT",
         "query_cancelled": "QUERY_CANCELLED",
     }
-    return mapping.get(internal_reason, internal_reason.upper()[:64] or "OK")
+    return mapping.get(internal_reason, internal_reason.upper().replace("-", "_").replace(" ", "_")[:64] or "OK")
 
 
 def _write_bytes_lf_atomic(path: Path, data: bytes) -> None:
@@ -262,11 +262,6 @@ def _request_to_plan(
     snapshot_cache_dir: Path,
 ) -> tuple[RunPlanInput, dict[str, Any]]:
     exec_mode = request_obj.get("execution_mode", "rule_baseline")
-    if exec_mode == "live_model":
-        raise NotImplementedError(
-            "execution_mode='live_model' is not enabled in M1 (strictly offline); "
-            "use 'rule_baseline' or 'scripted_fixture'."
-        )
 
     snapshot_ref = str(request_obj["snapshot_ref"])
     if db_path is not None:
@@ -353,6 +348,97 @@ def _request_to_plan(
     return plan, request_obj
 
 
+def _project_contract_claims(
+    raw_claims: list[dict[str, Any]],
+    *,
+    evidence_by_id: dict[str, dict[str, Any]],
+    scope_evidence_id: Any,
+    tz_name: str,
+) -> list[dict[str, Any]]:
+    """Project internal grounded claims to strict Contract v1.0 `$defs/claim` objects."""
+    contract_claims: list[dict[str, Any]] = []
+    for idx, raw_claim in enumerate(raw_claims, start=1):
+        raw_ev_id = raw_claim.get("evidence_id")
+        ev_id = scope_evidence_id(str(raw_ev_id)) if raw_ev_id else None
+        ev_rec = evidence_by_id.get(ev_id) if ev_id else None
+        vk = raw_claim.get("value_key")
+        val = raw_claim.get("value")
+        cur = raw_claim.get("currency")
+        kind = str(raw_claim.get("kind") or "observed")
+
+        if cur is not None and isinstance(val, int) and not isinstance(val, bool):
+            unit = "cents"
+        elif vk and ("ratio" in str(vk) or "rate" in str(vk)):
+            unit = "ratio"
+            cur = None
+        elif vk and "count" in str(vk):
+            unit = "count"
+            cur = None
+        elif isinstance(val, str):
+            unit = "text"
+            cur = None
+        else:
+            unit = "none"
+            cur = None
+
+        raw_dim_key = raw_claim.get("dimension_key")
+        dim_key = dict(raw_dim_key) if isinstance(raw_dim_key, dict) else None
+
+        c_obj: dict[str, Any] = {
+            "claim_id": f"c{idx:02d}",
+            "kind": kind,
+            "metric": ev_rec.get("metric") if ev_rec else None,
+            "dimension_key": dim_key,
+            "evidence_id": str(ev_id) if ev_id else None,
+            "value_key": str(vk) if vk else None,
+            "value": val,
+            "unit": unit,
+            "currency": cur,
+            "from": ev_rec.get("from") if ev_rec else None,
+            "to": ev_rec.get("to") if ev_rec else None,
+            "timezone": ev_rec.get("timezone") if ev_rec else tz_name,
+        }
+        if kind == "derived":
+            in_refs: list[dict[str, str]] = []
+            if ev_rec and ev_id:
+                ev_vals = ev_rec["values"]
+                if vk == "delta_net_cents" and "current_net_cents" in ev_vals and "previous_net_cents" in ev_vals:
+                    in_refs = [
+                        {"evidence_id": str(ev_id), "value_key": "current_net_cents"},
+                        {"evidence_id": str(ev_id), "value_key": "previous_net_cents"},
+                    ]
+                    derivation = "current_minus_previous_net_cents"
+                elif vk == "delta_paid_cents" and "current_paid_cents" in ev_vals and "previous_paid_cents" in ev_vals:
+                    in_refs = [
+                        {"evidence_id": str(ev_id), "value_key": "current_paid_cents"},
+                        {"evidence_id": str(ev_id), "value_key": "previous_paid_cents"},
+                    ]
+                    derivation = "current_minus_previous_paid_cents"
+                elif vk == "delta_refund_cents" and "current_refund_cents" in ev_vals and "previous_refund_cents" in ev_vals:
+                    in_refs = [
+                        {"evidence_id": str(ev_id), "value_key": "current_refund_cents"},
+                        {"evidence_id": str(ev_id), "value_key": "previous_refund_cents"},
+                    ]
+                    derivation = "current_minus_previous_refund_cents"
+                elif vk == "refund_explanation_ratio" and "delta_refund_cents" in ev_vals and "delta_net_cents" in ev_vals:
+                    in_refs = [
+                        {"evidence_id": str(ev_id), "value_key": "delta_refund_cents"},
+                        {"evidence_id": str(ev_id), "value_key": "delta_net_cents"},
+                    ]
+                    derivation = "delta_refund_cents_over_neg_delta_net_cents"
+                else:
+                    in_refs = [{"evidence_id": str(ev_id), "value_key": str(vk)}]
+                    derivation = "derived_from_evidence"
+            else:
+                derivation = "derived"
+            c_obj["input_refs"] = in_refs
+            c_obj["derivation"] = derivation
+            if unit == "ratio":
+                c_obj["rounding"] = {"mode": "half_up", "decimals": 6}
+        contract_claims.append(c_obj)
+    return contract_claims
+
+
 def export_contract_v1_bundle(
     *,
     request_obj: dict[str, Any],
@@ -360,8 +446,10 @@ def export_contract_v1_bundle(
     db_path: str | Path | None = None,
     contracts_dir: str | Path | None = None,
     retention_ttl_days: int = DEFAULT_RETENTION_TTL_DAYS,
+    llm_config: Any | None = None,
+    llm_client: Any | None = None,
 ) -> ExportedBundle:
-    """Validate request.json, execute Data Agent offline, and export a sealed Contract v1.0 bundle."""
+    """Validate request.json, execute Data Agent, and export a sealed Contract v1.0 bundle."""
     t_run_start = time.monotonic()
     validators = _load_validators(Path(contracts_dir) if contracts_dir else None)
     _assert_schema_valid(validators["request"], request_obj, "request.json")
@@ -391,8 +479,14 @@ def export_contract_v1_bundle(
             db_path=Path(db_path) if db_path else None,
             snapshot_cache_dir=Path(snap_tmp),
         )
-        runner = OfflineAnalyticsRunner()
-        internal: InternalRunResult = runner.run(plan)
+        if plan.execution_mode == "live_model":
+            from data_agent.llm_agent import LiveModelAnalyticsRunner
+
+            live_runner = LiveModelAnalyticsRunner(config=llm_config, client=llm_client)
+            internal: InternalRunResult = live_runner.run(plan)
+        else:
+            runner = OfflineAnalyticsRunner()
+            internal = runner.run(plan)
 
     as_of_utc = _to_utc_rfc3339(request_obj["as_of"])
     tz_name = str(request_obj.get("timezone") or "Asia/Shanghai")
@@ -439,12 +533,12 @@ def export_contract_v1_bundle(
             "parent_run_id": parent_run_id,
             "parent_relation": parent_relation,
             "producer_version": PRODUCER_VERSION,
-            "code_version": CODE_VERSION,
+            "code_version": "m2-live-model" if internal.execution_mode == "live_model" else CODE_VERSION,
             "execution_mode": internal.execution_mode,
-            "provider": None,
-            "model": None,
-            "sampling": None,
-            "prompt_fingerprint": None,
+            "provider": getattr(internal, "provider", None),
+            "model": getattr(internal, "model", None),
+            "sampling": getattr(internal, "sampling", None),
+            "prompt_fingerprint": getattr(internal, "prompt_fingerprint", None),
             "snapshot_ref": internal.snapshot_ref,
             "snapshot_sha256": internal.snapshot_sha256,
             "as_of": as_of_utc,
@@ -458,12 +552,16 @@ def export_contract_v1_bundle(
     }
     events.append(e1)
 
-    # 2. Emit tool.started / tool.completed pairs per physical attempt (fresh span_id per attempt!)
+    # 2. Emit model.* and tool.* pairs in exact causal order (fresh span_id per physical attempt!)
     physical_tool_attempts = 0
     executed_tool_attempts = 0
+    physical_model_attempts = 0
     distinct_tool_call_ids: set[str] = set()
+    committed_tool_event_ids: list[str] = []
+    last_model_decision_event_id: str | None = None
 
-    for step in internal.steps:
+    def _emit_step(step: Any, *, decision_event_id: str | None) -> None:
+        nonlocal physical_tool_attempts, executed_tool_attempts, span_counter
         distinct_tool_call_ids.add(step.tool_call_id)
         for att in step.attempts:
             physical_tool_attempts += 1
@@ -479,7 +577,6 @@ def export_contract_v1_bundle(
             if executed_flag is True:
                 executed_tool_attempts += 1
 
-            # tool.started
             seq_start = _next_seq()
             ev_start_id = _next_event_id(seq_start)
             events.append(
@@ -500,7 +597,7 @@ def export_contract_v1_bundle(
                         "step_id": step.step_id,
                         "tool_call_id": step.tool_call_id,
                         "attempt": att.attempt,
-                        "decision_event_id": None,
+                        "decision_event_id": decision_event_id,
                         "tool_name": res.tool or step.tool_name,
                         "tool_version": res.tool_version,
                         "args": dict(res.sanitized_args),
@@ -508,7 +605,6 @@ def export_contract_v1_bundle(
                 }
             )
 
-            # tool.completed
             seq_end = _next_seq()
             ev_end_id = _next_event_id(seq_end)
             projected_evidence: list[dict[str, Any]] = []
@@ -572,7 +668,7 @@ def export_contract_v1_bundle(
                 "step_id": step.step_id,
                 "tool_call_id": step.tool_call_id,
                 "attempt": att.attempt,
-                "decision_event_id": None,
+                "decision_event_id": decision_event_id,
                 "tool_name": res.tool or step.tool_name,
                 "tool_version": res.tool_version,
                 "status": mapped_status,
@@ -599,87 +695,144 @@ def export_contract_v1_bundle(
                     "payload": tool_completed_payload,
                 }
             )
+            committed_tool_event_ids.append(ev_end_id)
+
+    def _emit_model_attempt(ma: Any) -> str:
+        nonlocal physical_model_attempts, span_counter
+        physical_model_attempts += 1
+        span_counter += 1
+        model_span_id = _new_span_id(span_counter)
+        obs_ids = list(committed_tool_event_ids)
+
+        seq_ms = _next_seq()
+        ev_ms_id = _next_event_id(seq_ms)
+        events.append(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "producer_id": PRODUCER_ID,
+                "event_id": ev_ms_id,
+                "seq": seq_ms,
+                "occurred_at": utc_now_iso(),
+                "session_id": session_id,
+                "run_id": run_id,
+                "trace_id": trace_id,
+                "span_id": model_span_id,
+                "parent_span_id": root_span_id,
+                "span_kind": "model",
+                "type": "model.started",
+                "payload": {
+                    "step_id": str(ma.step_id),
+                    "attempt": int(ma.attempt),
+                    "observation_event_ids": obs_ids,
+                },
+            }
+        )
+
+        projected_action: dict[str, Any] | None = None
+        model_err: dict[str, Any] | None = None
+        if ma.status == "ok":
+            raw_act = ma.action or {}
+            act_kind = raw_act.get("kind")
+            if act_kind == "tool":
+                projected_action = {
+                    "kind": "tool",
+                    "tool_name": str(raw_act["tool_name"]),
+                    "args": dict(raw_act.get("args") or {}),
+                }
+            elif act_kind == "clarify":
+                raw_clar = raw_act.get("clarification") or internal.clarification or {}
+                projected_action = {
+                    "kind": "clarify",
+                    "clarification": {
+                        "question": str(raw_clar.get("message") or raw_clar.get("question") or "Please clarify."),
+                        "ambiguity_reason": _map_reason_code(internal.reason_code),
+                        "options": [str(opt) for opt in (raw_clar.get("options") or []) if str(opt).strip()],
+                    },
+                }
+            elif act_kind == "refuse":
+                ev_ids_now = sorted(evidence_by_id.keys())
+                raw_lims = raw_act.get("limitations") or internal.limitations
+                projected_action = {
+                    "kind": "refuse",
+                    "reason_code": _map_reason_code(str(raw_act.get("reason_code") or internal.reason_code)),
+                    "limitations": [_map_limitation(str(lim), ev_ids_now) for lim in raw_lims],
+                }
+            else:
+                ev_ids_now = sorted(evidence_by_id.keys())
+                raw_cls = raw_act.get("claims") if isinstance(raw_act.get("claims"), list) else internal.claims
+                raw_lims = raw_act.get("limitations") if isinstance(raw_act.get("limitations"), list) else internal.limitations
+                ans_out = str(raw_act.get("answer_outcome") or "partial")
+                if ans_out not in ("answered", "partial"):
+                    ans_out = "partial"
+                projected_action = {
+                    "kind": "finish",
+                    "answer_outcome": ans_out,
+                    "claims": _project_contract_claims(
+                        raw_cls,
+                        evidence_by_id=evidence_by_id,
+                        scope_evidence_id=_scope_evidence_id,
+                        tz_name=tz_name,
+                    ),
+                    "limitations": [_map_limitation(str(lim), ev_ids_now) for lim in raw_lims],
+                }
+        else:
+            model_err = _map_error_info(ma.error, ma.status)
+
+        seq_mc = _next_seq()
+        ev_mc_id = _next_event_id(seq_mc)
+        mc_payload: dict[str, Any] = {
+            "step_id": str(ma.step_id),
+            "attempt": int(ma.attempt),
+            "status": str(ma.status),
+            "observation_event_ids": obs_ids,
+            "action": projected_action,
+            "usage": dict(ma.usage) if isinstance(ma.usage, dict) else None,
+            "elapsed_ms": max(int(ma.elapsed_ms), 0),
+            "error": model_err,
+        }
+        if isinstance(ma.public_summary, str) and ma.public_summary.strip():
+            mc_payload["public_summary"] = ma.public_summary[:512]
+        if isinstance(ma.provider_request_id, str) and ma.provider_request_id.strip():
+            mc_payload["provider_request_id"] = ma.provider_request_id[:128]
+
+        events.append(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "producer_id": PRODUCER_ID,
+                "event_id": ev_mc_id,
+                "seq": seq_mc,
+                "occurred_at": utc_now_iso(),
+                "session_id": session_id,
+                "run_id": run_id,
+                "trace_id": trace_id,
+                "span_id": model_span_id,
+                "parent_span_id": root_span_id,
+                "span_kind": "model",
+                "type": "model.completed",
+                "payload": mc_payload,
+            }
+        )
+        return ev_mc_id
+
+    timeline = getattr(internal, "timeline", None)
+    model_attempts = getattr(internal, "model_attempts", None)
+    if timeline and isinstance(model_attempts, list):
+        for entry_kind, entry_idx in timeline:
+            if entry_kind == "model":
+                last_model_decision_event_id = _emit_model_attempt(model_attempts[entry_idx])
+            elif entry_kind == "tool":
+                _emit_step(internal.steps[entry_idx], decision_event_id=last_model_decision_event_id)
+    else:
+        for step in internal.steps:
+            _emit_step(step, decision_event_id=None)
 
     # 3. Project claims, limitations, clarification, error to strict Contract v1.0 shapes
-    contract_claims: list[dict[str, Any]] = []
-    for idx, raw_claim in enumerate(internal.claims, start=1):
-        raw_ev_id = raw_claim.get("evidence_id")
-        ev_id = _scope_evidence_id(str(raw_ev_id)) if raw_ev_id else None
-        ev_rec = evidence_by_id.get(ev_id) if ev_id else None
-        vk = raw_claim.get("value_key")
-        val = raw_claim.get("value")
-        cur = raw_claim.get("currency")
-        kind = str(raw_claim.get("kind") or "observed")
-
-        # Determine exact unit matching schema enum
-        if cur is not None and isinstance(val, int) and not isinstance(val, bool):
-            unit = "cents"
-        elif vk and ("ratio" in str(vk) or "rate" in str(vk)):
-            unit = "ratio"
-            cur = None
-        elif vk and "count" in str(vk):
-            unit = "count"
-            cur = None
-        elif isinstance(val, str):
-            unit = "text"
-            cur = None
-        else:
-            unit = "none"
-            cur = None
-
-        c_obj: dict[str, Any] = {
-            "claim_id": f"c{idx:02d}",
-            "kind": kind,
-            "metric": ev_rec.get("metric") if ev_rec else None,
-            "dimension_key": None,
-            "evidence_id": str(ev_id) if ev_id else None,
-            "value_key": str(vk) if vk else None,
-            "value": val,
-            "unit": unit,
-            "currency": cur,
-            "from": ev_rec.get("from") if ev_rec else None,
-            "to": ev_rec.get("to") if ev_rec else None,
-            "timezone": ev_rec.get("timezone") if ev_rec else tz_name,
-        }
-        if kind == "derived":
-            # Build verified input_refs pointing to exact value_keys in committed same-Run evidence
-            in_refs: list[dict[str, str]] = []
-            if ev_rec and ev_id:
-                ev_vals = ev_rec["values"]
-                if vk == "delta_net_cents" and "current_net_cents" in ev_vals and "previous_net_cents" in ev_vals:
-                    in_refs = [
-                        {"evidence_id": str(ev_id), "value_key": "current_net_cents"},
-                        {"evidence_id": str(ev_id), "value_key": "previous_net_cents"},
-                    ]
-                    derivation = "current_minus_previous_net_cents"
-                elif vk == "delta_paid_cents" and "current_paid_cents" in ev_vals and "previous_paid_cents" in ev_vals:
-                    in_refs = [
-                        {"evidence_id": str(ev_id), "value_key": "current_paid_cents"},
-                        {"evidence_id": str(ev_id), "value_key": "previous_paid_cents"},
-                    ]
-                    derivation = "current_minus_previous_paid_cents"
-                elif vk == "delta_refund_cents" and "current_refund_cents" in ev_vals and "previous_refund_cents" in ev_vals:
-                    in_refs = [
-                        {"evidence_id": str(ev_id), "value_key": "current_refund_cents"},
-                        {"evidence_id": str(ev_id), "value_key": "previous_refund_cents"},
-                    ]
-                    derivation = "current_minus_previous_refund_cents"
-                elif vk == "refund_explanation_ratio" and "delta_refund_cents" in ev_vals and "delta_net_cents" in ev_vals:
-                    in_refs = [
-                        {"evidence_id": str(ev_id), "value_key": "delta_refund_cents"},
-                        {"evidence_id": str(ev_id), "value_key": "delta_net_cents"},
-                    ]
-                    derivation = "delta_refund_cents_over_neg_delta_net_cents"
-                else:
-                    in_refs = [{"evidence_id": str(ev_id), "value_key": str(vk)}]
-                    derivation = "derived_from_evidence"
-            else:
-                derivation = "derived"
-            c_obj["input_refs"] = in_refs
-            c_obj["derivation"] = derivation
-            if unit == "ratio":
-                c_obj["rounding"] = {"mode": "half_up", "decimals": 6}
-        contract_claims.append(c_obj)
+    contract_claims = _project_contract_claims(
+        internal.claims,
+        evidence_by_id=evidence_by_id,
+        scope_evidence_id=_scope_evidence_id,
+        tz_name=tz_name,
+    )
 
     all_ev_ids = sorted(evidence_by_id.keys())
     contract_limitations = [_map_limitation(lim, all_ev_ids) for lim in internal.limitations]
@@ -701,10 +854,11 @@ def export_contract_v1_bundle(
         "physical_tool_attempts": physical_tool_attempts,
         "logical_tool_calls": len(distinct_tool_call_ids),
         "executed_tool_attempts": executed_tool_attempts,
-        "physical_model_attempts": 0,
+        "physical_model_attempts": physical_model_attempts,
         "elapsed_ms": elapsed_ms,
     }
     reason_code = _map_reason_code(internal.reason_code)
+    run_usage = getattr(internal, "usage", None)
 
     # 4. Emit run.finished (unique terminal event at seq = last_seq)
     final_seq = _next_seq()
@@ -730,7 +884,7 @@ def export_contract_v1_bundle(
                 "final_seq": final_seq,
                 "reason_code": reason_code,
                 "elapsed_ms": elapsed_ms,
-                "usage": None,
+                "usage": run_usage,
                 "budget_usage": budget_usage,
                 "claims": contract_claims,
                 "limitations": contract_limitations,
@@ -763,7 +917,7 @@ def export_contract_v1_bundle(
         "clarification": contract_clarification,
         "error": run_error,
         "budget_usage": budget_usage,
-        "usage": None,
+        "usage": run_usage,
     }
 
     # 6. Validate EVERY event & result against Draft 2020-12 schemas, size/depth limits, and privacy guards!
