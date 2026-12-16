@@ -6,6 +6,7 @@ strict integer-cent arithmetic, and structured allowlisted Evidence outputs.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 import threading
 import time
@@ -23,6 +24,7 @@ from data_agent.sqlite_engine import QueryExecutionError, QueryInterruptedError,
 from data_agent.time_money import HalfOpenInterval
 
 TOOL_VERSION = "1"
+_DEFAULT_COMPLETENESS_TABLES: tuple[str, ...] = ("orders", "payment_events", "refunds")
 
 
 @dataclass
@@ -79,6 +81,34 @@ class GovernedToolbox:
         self.registry = registry or MetricRegistry()
         self.as_of = as_of or engine.default_as_of
         self._ev_counter = 0
+        self._completeness_cache: dict[
+            tuple[str, str, tuple[str, ...], str],
+            tuple[dict[str, Any], str],
+        ] = {}
+
+    def _get_completeness(
+        self,
+        interval: HalfOpenInterval,
+        *,
+        tables: tuple[str, ...] = _DEFAULT_COMPLETENESS_TABLES,
+        timeout_ms: int,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        normalized_tables = tuple(tables)
+        cache_key = (interval.start_iso, interval.end_iso, normalized_tables, self.as_of)
+        cached = self._completeness_cache.get(cache_key)
+        if cached is not None:
+            cached_result, cached_fingerprint = cached
+            return copy.deepcopy(cached_result), cached_fingerprint
+        result, fingerprint = self.engine.check_data_completeness(
+            interval,
+            tables=normalized_tables,
+            as_of=self.as_of,
+            timeout_ms=timeout_ms,
+            cancel_event=cancel_event,
+        )
+        self._completeness_cache[cache_key] = (copy.deepcopy(result), fingerprint)
+        return result, fingerprint
 
     def _next_evidence_id(self) -> str:
         self._ev_counter += 1
@@ -329,10 +359,9 @@ class GovernedToolbox:
 
         try:
             _check_interval_span(interval, self.scope.max_span_months)
-            result, fingerprint = self.engine.check_data_completeness(
+            result, fingerprint = self._get_completeness(
                 interval,
                 tables=tables,
-                as_of=self.as_of,
                 timeout_ms=timeout_ms or self.budget.policy.query_timeout_ms,
                 cancel_event=cancel_event,
             )
@@ -449,8 +478,8 @@ class GovernedToolbox:
         try:
             _check_interval_span(interval, self.scope.max_span_months)
             effective_timeout = timeout_ms or self.budget.policy.query_timeout_ms
-            comp, _ = self.engine.check_data_completeness(
-                interval, as_of=self.as_of, timeout_ms=effective_timeout, cancel_event=cancel_event
+            comp, _ = self._get_completeness(
+                interval, timeout_ms=effective_timeout, cancel_event=cancel_event
             )
             totals, fingerprint = self.engine.query_period_totals(
                 time_basis=definition.time_basis,
@@ -583,11 +612,11 @@ class GovernedToolbox:
             _check_interval_span(current_interval, self.scope.max_span_months)
             _check_interval_span(previous_interval, self.scope.max_span_months)
             effective_timeout = timeout_ms or self.budget.policy.query_timeout_ms
-            cur_comp, _ = self.engine.check_data_completeness(
-                current_interval, as_of=self.as_of, timeout_ms=effective_timeout, cancel_event=cancel_event
+            cur_comp, _ = self._get_completeness(
+                current_interval, timeout_ms=effective_timeout, cancel_event=cancel_event
             )
-            prev_comp, _ = self.engine.check_data_completeness(
-                previous_interval, as_of=self.as_of, timeout_ms=effective_timeout, cancel_event=cancel_event
+            prev_comp, _ = self._get_completeness(
+                previous_interval, timeout_ms=effective_timeout, cancel_event=cancel_event
             )
             cur_totals, cur_fp = self.engine.query_period_totals(
                 time_basis=definition.time_basis,
@@ -775,8 +804,8 @@ class GovernedToolbox:
             effective_timeout = timeout_ms or self.budget.policy.query_timeout_ms
             max_groups = min(self.scope.max_groups, self.budget.policy.max_groups)
 
-            cur_comp, _ = self.engine.check_data_completeness(
-                current_interval, as_of=self.as_of, timeout_ms=effective_timeout, cancel_event=cancel_event
+            cur_comp, _ = self._get_completeness(
+                current_interval, timeout_ms=effective_timeout, cancel_event=cancel_event
             )
             cur_rows, cur_trunc, cur_fp = self.engine.query_dimension_breakdown(
                 time_basis=definition.time_basis,
@@ -797,9 +826,8 @@ class GovernedToolbox:
             prev_trunc = False
             prev_fp = ""
             if previous_interval is not None:
-                prev_comp, _ = self.engine.check_data_completeness(
+                prev_comp, _ = self._get_completeness(
                     previous_interval,
-                    as_of=self.as_of,
                     timeout_ms=effective_timeout,
                     cancel_event=cancel_event,
                 )
@@ -1008,8 +1036,8 @@ class GovernedToolbox:
             _check_interval_span(current_interval, self.scope.max_span_months)
             effective_timeout = timeout_ms or self.budget.policy.query_timeout_ms
             max_groups = min(self.scope.max_groups, self.budget.policy.max_groups)
-            cur_comp, _ = self.engine.check_data_completeness(
-                current_interval, as_of=self.as_of, timeout_ms=effective_timeout, cancel_event=cancel_event
+            cur_comp, _ = self._get_completeness(
+                current_interval, timeout_ms=effective_timeout, cancel_event=cancel_event
             )
             cur_items, cur_trunc, cur_fp = self.engine.query_refund_composition(
                 time_basis=definition.time_basis,
@@ -1029,9 +1057,8 @@ class GovernedToolbox:
             prev_trunc = False
             if previous_interval is not None:
                 _check_interval_span(previous_interval, self.scope.max_span_months)
-                prev_comp, _ = self.engine.check_data_completeness(
+                prev_comp, _ = self._get_completeness(
                     previous_interval,
-                    as_of=self.as_of,
                     timeout_ms=effective_timeout,
                     cancel_event=cancel_event,
                 )
@@ -1177,8 +1204,8 @@ class GovernedToolbox:
         try:
             effective_timeout = timeout_ms or self.budget.policy.query_timeout_ms
             max_groups = min(self.scope.max_groups, self.budget.policy.max_groups)
-            cur_comp, _ = self.engine.check_data_completeness(
-                current_interval, as_of=self.as_of, timeout_ms=effective_timeout, cancel_event=cancel_event
+            cur_comp, _ = self._get_completeness(
+                current_interval, timeout_ms=effective_timeout, cancel_event=cancel_event
             )
             cur_tot, cur_fp = self.engine.query_period_totals(
                 time_basis=definition.time_basis,
@@ -1210,9 +1237,8 @@ class GovernedToolbox:
 
             delta_summary: dict[str, Any] = {}
             if previous_interval is not None:
-                prev_comp, _ = self.engine.check_data_completeness(
+                prev_comp, _ = self._get_completeness(
                     previous_interval,
-                    as_of=self.as_of,
                     timeout_ms=effective_timeout,
                     cancel_event=cancel_event,
                 )

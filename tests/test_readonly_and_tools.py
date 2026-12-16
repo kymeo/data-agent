@@ -7,9 +7,9 @@ import threading
 
 import pytest
 
-from data_agent.access import BudgetTracker, resolve_budget_policy, resolve_trusted_scope
+from data_agent.access import BudgetPolicy, BudgetTracker, resolve_budget_policy, resolve_trusted_scope
 from data_agent.privacy import PrivacyLeakError, assert_no_sensitive_leaks, scan_sensitive_leaks
-from data_agent.sqlite_engine import ReadOnlySQLiteEngine
+from data_agent.sqlite_engine import QueryExecutionError, ReadOnlySQLiteEngine
 from data_agent.synthetic_data import build_snapshot
 from data_agent.time_money import HalfOpenInterval
 from data_agent.tools import GovernedToolbox
@@ -191,3 +191,149 @@ def test_privacy_guard_catches_sql_sentinels_secrets_and_pii() -> None:
         assert scan_sensitive_leaks(bad)
         with pytest.raises(PrivacyLeakError):
             assert_no_sensitive_leaks(bad)
+
+
+def test_completeness_cache_deduplicates_db_scans_across_full_drilldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = build_snapshot("demo_refund_driven", tmp_path / "cache_drill.sqlite")
+    engine = ReadOnlySQLiteEngine(snap.path)
+    feb = HalfOpenInterval.from_year_month("2026-02")
+    mar = HalfOpenInterval.from_year_month("2026-03")
+
+    calls: list[tuple[str, str, tuple[str, ...], str | None]] = []
+    real_check = engine.check_data_completeness
+
+    def _spy_check(
+        interval: HalfOpenInterval,
+        *,
+        tables: tuple[str, ...] = ("orders", "payment_events", "refunds"),
+        as_of: str | None = None,
+        timeout_ms: int = 2000,
+        cancel_event: threading.Event | None = None,
+    ):
+        calls.append((interval.start_iso, interval.end_iso, tuple(tables), as_of))
+        return real_check(
+            interval,
+            tables=tables,
+            as_of=as_of,
+            timeout_ms=timeout_ms,
+            cancel_event=cancel_event,
+        )
+
+    monkeypatch.setattr(engine, "check_data_completeness", _spy_check)
+
+    tracker = BudgetTracker(BudgetPolicy(max_tool_calls=20))
+    tb = GovernedToolbox(engine, resolve_trusted_scope("scope-all"), tracker)
+
+    r_comp_1 = tb.check_data_completeness(mar)
+    r_comp_2 = tb.check_data_completeness(mar)
+    r_qm = tb.query_metric("cohort_net_sales@1", mar)
+    r_cmp = tb.compare_periods("cohort_net_sales@1", mar, feb)
+    r_bd = tb.breakdown_by_dimension("cohort_net_sales@1", "channel", mar, previous_interval=feb)
+    r_ref = tb.inspect_refund_composition("cohort_net_sales@1", mar, previous_interval=feb, channel="app")
+    r_rec = tb.reconcile_totals("cohort_net_sales@1", "channel", mar, previous_interval=feb)
+    r_sub_tbl = tb.check_data_completeness(mar, tables=("orders",))
+
+    for res in (r_comp_1, r_comp_2, r_qm, r_cmp, r_bd, r_ref, r_rec, r_sub_tbl):
+        assert res.status == "ok"
+        assert res.executed is True
+        assert len(res.evidence) == 1
+
+    # Evidence shape, fingerprint, and tool budget accounting stay completely intact
+    assert r_comp_1.evidence[0]["evidence_id"] != r_comp_2.evidence[0]["evidence_id"]
+    assert r_comp_1.evidence[0]["query_fingerprint"] == r_comp_2.evidence[0]["query_fingerprint"]
+    assert r_comp_1.data == r_comp_2.data
+    assert tracker.physical_tool_attempts == 8
+    assert tracker.logical_tool_calls == 8
+
+    # Across all 8 tool calls touching mar/feb across 6 methods, SQLite was scanned ONCE per unique key
+    assert calls == [
+        (mar.start_iso, mar.end_iso, ("orders", "payment_events", "refunds"), engine.default_as_of),
+        (feb.start_iso, feb.end_iso, ("orders", "payment_events", "refunds"), engine.default_as_of),
+        (mar.start_iso, mar.end_iso, ("orders",), engine.default_as_of),
+    ]
+
+    # Cache is run-scoped (per GovernedToolbox instance), not leaked across runs or distinct as_of values
+    tb2 = GovernedToolbox(
+        engine,
+        resolve_trusted_scope("scope-all"),
+        BudgetTracker(BudgetPolicy(max_tool_calls=8)),
+        as_of="2026-04-02T00:00:00+08:00",
+    )
+    r_other = tb2.query_metric("cohort_net_sales@1", mar)
+    assert r_other.status == "ok"
+    assert len(calls) == 4
+    assert calls[-1][3] == "2026-04-02T00:00:00+08:00"
+
+
+def test_completeness_cache_never_caches_interrupted_or_error_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = build_snapshot("demo_refund_driven", tmp_path / "cache_err.sqlite")
+    engine = ReadOnlySQLiteEngine(snap.path, progress_steps=1)
+    mar = HalfOpenInterval.from_year_month("2026-03")
+    feb = HalfOpenInterval.from_year_month("2026-02")
+
+    real_check = engine.check_data_completeness
+    call_count = 0
+    fail_once = True
+
+    def _spy_check(
+        interval: HalfOpenInterval,
+        *,
+        tables: tuple[str, ...] = ("orders", "payment_events", "refunds"),
+        as_of: str | None = None,
+        timeout_ms: int = 2000,
+        cancel_event: threading.Event | None = None,
+    ):
+        nonlocal call_count, fail_once
+        call_count += 1
+        if interval == feb and fail_once:
+            fail_once = False
+            raise QueryExecutionError("db_error", "Transient read error", retryable=True)
+        return real_check(
+            interval,
+            tables=tables,
+            as_of=as_of,
+            timeout_ms=timeout_ms,
+            cancel_event=cancel_event,
+        )
+
+    monkeypatch.setattr(engine, "check_data_completeness", _spy_check)
+
+    tb = GovernedToolbox(
+        engine,
+        resolve_trusted_scope("scope-all"),
+        BudgetTracker(BudgetPolicy(max_tool_calls=12)),
+    )
+
+    # 1. Cancelled completeness check must NOT be cached
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    r_cancel = tb.check_data_completeness(mar, cancel_event=cancel_ev)
+    assert r_cancel.status == "query_cancelled"
+    assert call_count == 1
+
+    r_ok_mar = tb.check_data_completeness(mar)
+    assert r_ok_mar.status == "ok"
+    assert call_count == 2
+
+    # Subsequent analytical call reuses the successful cached mar result
+    r_qm_mar = tb.query_metric("cohort_net_sales@1", mar)
+    assert r_qm_mar.status == "ok"
+    assert call_count == 2
+
+    # 2. Erroring completeness check must NOT be cached
+    r_err_feb = tb.query_metric("cohort_net_sales@1", feb)
+    assert r_err_feb.status == "error"
+    assert call_count == 3
+
+    r_ok_feb = tb.query_metric("cohort_net_sales@1", feb)
+    assert r_ok_feb.status == "ok"
+    assert call_count == 4
+
+    # Subsequent call on feb now hits cache
+    r_comp_feb = tb.check_data_completeness(feb)
+    assert r_comp_feb.status == "ok"
+    assert call_count == 4
