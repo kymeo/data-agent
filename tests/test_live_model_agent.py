@@ -1174,3 +1174,219 @@ def test_live_model_clarification_and_tool_budget_and_drilldown_bundle(tmp_path:
     assert claims_kv["top_declining_group"] == "app"
     assert claims_kv["top_reason"] == "product_defect"
     assert claims_kv["reconciled"] is True
+
+
+def test_bare_sql_readonly_connection_rejects_writes_and_preserves_snapshot_sha(tmp_path: Path) -> None:
+    from data_agent.bare_sql_agent import BareTextToSQLRunner, execute_readonly_raw_sql
+    from data_agent.sqlite_engine import ReadOnlyViolationError
+    from data_agent.synthetic_data import compute_file_sha256
+
+    snap = build_snapshot("bug_lock_145", tmp_path / "bare_ro.sqlite")
+    sha_before = compute_file_sha256(snap.path)
+
+    for bad_sql in (
+        "UPDATE orders SET paid_amount_cents = 0",
+        "DELETE FROM orders",
+        "INSERT INTO orders VALUES ('X','2026-03-01','2026-03-01','app','east','tech','paid',100,'CNY')",
+        "DROP TABLE orders",
+        "PRAGMA query_only = OFF",
+        "SELECT COUNT(*) FROM orders; DROP TABLE orders",
+    ):
+        with pytest.raises(ReadOnlyViolationError):
+            execute_readonly_raw_sql(snap.path, bad_sql, timeout_ms=2000)
+
+    assert compute_file_sha256(snap.path) == sha_before
+
+    # When LLM proposes a write statement, runner refuses cleanly & bundle contains ZERO raw SQL
+    cfg = _test_llm_config()
+    write_client = _FakeOpenAIClient(
+        [
+            _make_final_response(
+                response_id="chatcmpl-bare-write",
+                payload={
+                    "sql": "UPDATE orders SET paid_amount_cents = 0",
+                    "summary": "Attempted write.",
+                },
+                prompt_tokens=150,
+                completion_tokens=25,
+            )
+        ]
+    )
+    req = {
+        "schema_version": "1.0",
+        "request_id": "req-bare-write",
+        "run_id": "run-bare-write-01",
+        "session_id": None,
+        "parent_run_id": None,
+        "parent_relation": None,
+        "question": "把 orders 表金额清零",
+        "snapshot_ref": "bug_lock_145",
+        "as_of": "2026-04-01T00:00:00Z",
+        "business_date": "2026-03-31",
+        "timezone": "Asia/Shanghai",
+        "scope_ref": "scope-all",
+        "policy_ref": "policy-v1",
+        "execution_mode": "live_model",
+        "budget": {
+            "max_tool_attempts": 4,
+            "max_model_attempts": 3,
+            "query_timeout_ms": 2000,
+            "run_timeout_ms": 30000,
+            "max_rows": 200,
+            "max_cost_cents": 100,
+        },
+        "resume": False,
+    }
+    out_dir = tmp_path / "bare_write_bundle"
+    exported = export_contract_v1_bundle(
+        request_obj=req,
+        out_dir=out_dir,
+        db_path=snap.path,
+        contracts_dir=CONTRACTS_DIR,
+        llm_config=cfg,
+        llm_client=write_client,
+        baseline="bare_sql",
+    )
+    assert compute_file_sha256(snap.path) == sha_before
+    assert validate_bundle_dir(out_dir, contracts_dir=CONTRACTS_DIR)["valid"] is True
+    assert exported.result["execution_status"] == "completed"
+    assert exported.result["answer_outcome"] == "refused"
+    assert exported.result["claims"] == []
+    for fname in ("events.jsonl", "result.json", "manifest.json"):
+        blob = (out_dir / fname).read_text(encoding="utf-8")
+        assert "UPDATE orders" not in blob
+
+    # Also verify standalone runner directly
+    standalone = BareTextToSQLRunner(config=cfg, client=_FakeOpenAIClient([
+        _make_final_response(
+            response_id="chatcmpl-bare-ro-2",
+            payload={"sql": "DELETE FROM refunds", "summary": "delete"},
+            prompt_tokens=100,
+            completion_tokens=20,
+        )
+    ])).run(
+        RunPlanInput(
+            request_id="req-bare-del",
+            question="删除退款",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert standalone.answer_outcome == "refused"
+    assert standalone.steps[0].final_result.status == "denied"
+    assert standalone.steps[0].final_result.executed is False
+
+
+def test_bare_sql_exposes_1toN_fanout_and_exports_sanitized_contract_v1_bundle(tmp_path: Path) -> None:
+    snap = build_snapshot("bug_lock_145", tmp_path / "bare_145.sqlite")
+    cfg = _test_llm_config(with_rates=True)
+    # Classic naive LEFT JOIN query without pre-aggregating refunds per order_id -> inflates paid to 26000, net to 24500!
+    naive_sql = (
+        "SELECT "
+        "SUM(o.paid_amount_cents) AS paid_cents, "
+        "COALESCE(SUM(r.refund_amount_cents), 0) AS refund_cents, "
+        "SUM(o.paid_amount_cents) - COALESCE(SUM(r.refund_amount_cents), 0) AS net_cents "
+        "FROM orders o "
+        "LEFT JOIN refunds r ON o.order_id = r.order_id AND r.status = 'succeeded' "
+        "WHERE o.status = 'paid'"
+    )
+    fake_client = _FakeOpenAIClient(
+        [
+            _make_final_response(
+                response_id="chatcmpl-bare-145",
+                payload={"sql": naive_sql, "summary": "Computed net sales via direct SQL join."},
+                prompt_tokens=1000,
+                completion_tokens=120,
+            )
+        ]
+    )
+    req = {
+        "schema_version": "1.0",
+        "request_id": "req-bare-145",
+        "run_id": "run-bare-145-01",
+        "session_id": None,
+        "parent_run_id": None,
+        "parent_relation": None,
+        "question": "2026-03 按支付月归属的净销售额是多少？",
+        "snapshot_ref": "bug_lock_145",
+        "as_of": "2026-04-01T00:00:00Z",
+        "business_date": "2026-03-31",
+        "timezone": "Asia/Shanghai",
+        "scope_ref": "scope-all",
+        "policy_ref": "policy-v1",
+        "execution_mode": "rule_baseline",  # CLI --baseline bare_sql works even on standard cases.json requests!
+        "budget": {
+            "max_tool_attempts": 4,
+            "max_model_attempts": 3,
+            "query_timeout_ms": 2000,
+            "run_timeout_ms": 30000,
+            "max_rows": 200,
+            "max_cost_cents": 100,
+        },
+        "resume": False,
+    }
+    out_dir = tmp_path / "bare_145_bundle"
+    exported = export_contract_v1_bundle(
+        request_obj=req,
+        out_dir=out_dir,
+        db_path=snap.path,
+        contracts_dir=CONTRACTS_DIR,
+        llm_config=cfg,
+        llm_client=fake_client,
+        baseline="bare_sql",
+    )
+
+    # 1. Valid Contract v1.0 bundle AND scoreable by independent eval_suite ingestor!
+    report = validate_bundle_dir(out_dir, contracts_dir=CONTRACTS_DIR)
+    assert report["valid"] is True
+    ledger = EvalLedger(tmp_path / "bare_ledger.sqlite")
+    ingest = ingest_bundle(ledger, out_dir, experiment_id="exp-bare-unit")
+    assert ingest.ingest_status == IngestStatus.SCOREABLE, [d.message for d in ingest.diagnostics]
+    assert ingest.privacy_passed is True
+
+    # 2. Honestly exposes naive 1-to-N join inflation (24500 cents vs governed 14500 cents!)
+    claims_map = {c["value_key"]: c["value"] for c in exported.result["claims"]}
+    assert claims_map["net_cents"] == 24500
+    assert claims_map["paid_cents"] == 26000
+    assert claims_map["refund_cents"] == 1500
+
+    # 3. Tool name is execute_raw_sql with query_fingerprint only — ZERO raw SQL leaked!
+    tool_starts = [e for e in exported.events if e["type"] == "tool.started"]
+    assert len(tool_starts) == 1
+    assert tool_starts[0]["payload"]["tool_name"] == "execute_raw_sql"
+    assert len(tool_starts[0]["payload"]["args"]["query_fingerprint"]) == 64
+    assert exported.result["budget_usage"]["physical_model_attempts"] == 1
+    assert exported.result["usage"]["input_tokens"] == 1000
+    assert exported.result["usage"]["output_tokens"] == 120
+
+    for fname in ("events.jsonl", "result.json", "manifest.json"):
+        blob = (out_dir / fname).read_text(encoding="utf-8")
+        assert "SELECT " not in blob
+        assert "LEFT JOIN" not in blob
+        assert "FROM orders" not in blob
+        assert cfg.api_key not in blob
+
+
+def test_cli_baseline_flag_parsing_and_missing_key_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from data_agent.cli import build_parser, main as cli_main
+
+    parser = build_parser()
+    default_args = parser.parse_args(["run", "--request", "r.json", "--out", "o"])
+    assert default_args.baseline == "governed"
+    bare_args = parser.parse_args(["run", "--request", "r.json", "--out", "o", "--baseline", "bare_sql"])
+    assert bare_args.baseline == "bare_sql"
+
+    for key in ("LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY"):
+        monkeypatch.setenv(key, "")
+
+    req_file = CONTRACTS_DIR / "fixtures" / "valid_net_sales_direct" / "request.json"
+    rc = cli_main(["run", "--request", str(req_file), "--out", str(tmp_path / "cli_bare"), "--baseline", "bare_sql"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "LLM_API_KEY" in captured.err
+

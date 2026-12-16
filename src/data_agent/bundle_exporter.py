@@ -448,8 +448,11 @@ def export_contract_v1_bundle(
     retention_ttl_days: int = DEFAULT_RETENTION_TTL_DAYS,
     llm_config: Any | None = None,
     llm_client: Any | None = None,
+    baseline: str = "governed",
 ) -> ExportedBundle:
     """Validate request.json, execute Data Agent, and export a sealed Contract v1.0 bundle."""
+    if baseline not in ("governed", "bare_sql"):
+        raise ValueError(f"Unsupported baseline {baseline!r}; expected 'governed' or 'bare_sql'.")
     t_run_start = time.monotonic()
     validators = _load_validators(Path(contracts_dir) if contracts_dir else None)
     _assert_schema_valid(validators["request"], request_obj, "request.json")
@@ -479,11 +482,16 @@ def export_contract_v1_bundle(
             db_path=Path(db_path) if db_path else None,
             snapshot_cache_dir=Path(snap_tmp),
         )
-        if plan.execution_mode == "live_model":
+        if baseline == "bare_sql":
+            from data_agent.bare_sql_agent import BareTextToSQLRunner
+
+            bare_runner = BareTextToSQLRunner(config=llm_config, client=llm_client)
+            internal: InternalRunResult = bare_runner.run(plan)
+        elif plan.execution_mode == "live_model":
             from data_agent.llm_agent import LiveModelAnalyticsRunner
 
             live_runner = LiveModelAnalyticsRunner(config=llm_config, client=llm_client)
-            internal: InternalRunResult = live_runner.run(plan)
+            internal = live_runner.run(plan)
         else:
             runner = OfflineAnalyticsRunner()
             internal = runner.run(plan)
@@ -533,7 +541,13 @@ def export_contract_v1_bundle(
             "parent_run_id": parent_run_id,
             "parent_relation": parent_relation,
             "producer_version": PRODUCER_VERSION,
-            "code_version": "m2-live-model" if internal.execution_mode == "live_model" else CODE_VERSION,
+            "code_version": (
+                "m2-bare-sql"
+                if baseline == "bare_sql"
+                else "m2-live-model"
+                if internal.execution_mode == "live_model"
+                else CODE_VERSION
+            ),
             "execution_mode": internal.execution_mode,
             "provider": getattr(internal, "provider", None),
             "model": getattr(internal, "model", None),

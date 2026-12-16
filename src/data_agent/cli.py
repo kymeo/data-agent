@@ -26,6 +26,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         out_dir=Path(args.out),
         db_path=Path(args.db) if args.db else None,
         contracts_dir=Path(args.contracts) if args.contracts else None,
+        baseline=args.baseline,
     )
     if args.html:
         html_out = Path(args.html).resolve()
@@ -94,6 +95,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--db", default=None, help="Optional explicit SQLite snapshot file path")
     p_run.add_argument("--contracts", default=None, help="Optional path to contracts/ directory")
     p_run.add_argument("--html", default=None, help="Optional path to write deterministic static HTML evidence report")
+    p_run.add_argument(
+        "--baseline",
+        choices=["governed", "bare_sql"],
+        default="governed",
+        help="Execution baseline: 'governed' (default) or 'bare_sql' (raw Text-to-SQL Baseline A)",
+    )
     p_run.set_defaults(func=_cmd_run)
 
     p_snap = sub.add_parser("build-snapshots", help="Generate all deterministic M1 synthetic SQLite snapshots")
