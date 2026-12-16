@@ -263,9 +263,18 @@ def _parse_evidence_item(
     tool_executed: bool,
     default_snapshot_ref: str | None,
     evidence_source: str,
+    attempt_args: dict[str, Any] | None = None,
 ) -> NormalizedEvidence:
     filters = dict(item.get("filters") or {}) if isinstance(item.get("filters"), dict) else {}
     channel = filters.get("channel") if isinstance(filters.get("channel"), str) else None
+    if channel is None and isinstance(attempt_args, dict):
+        arg_ch = attempt_args.get("channel")
+        if isinstance(arg_ch, str) and arg_ch and arg_ch.lower() != "all":
+            channel = arg_ch
+        elif isinstance(attempt_args.get("filters"), dict):
+            f_ch = attempt_args["filters"].get("channel")
+            if isinstance(f_ch, str) and f_ch and f_ch.lower() != "all":
+                channel = f_ch
     values = dict(item.get("values") or {}) if isinstance(item.get("values"), dict) else {}
 
     metric = item.get("metric")
@@ -394,6 +403,7 @@ def extract_tool_attempts_and_evidence(
                     tool_executed=bool(attempt.executed),
                     default_snapshot_ref=default_snapshot,
                     evidence_source=evidence_source,
+                    attempt_args=attempt.args,
                 )
                 attempt.evidence.append(ev_obj)
                 evidence_map[ev_obj.evidence_id] = ev_obj

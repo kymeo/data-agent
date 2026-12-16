@@ -40,6 +40,12 @@ METRIC_KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "net_cents": ("net_cents", "net_sales_cents", "current_net_cents"),
     "paid_cents": ("paid_cents", "gross_paid_cents", "current_paid_cents"),
     "refund_cents": ("refund_cents", "total_refund_cents", "current_refund_cents"),
+    "delta_net_cents": ("delta_net_cents", "total_net_delta_cents", "total_delta_net_cents"),
+    "total_net_delta_cents": ("total_net_delta_cents", "delta_net_cents", "total_delta_net_cents"),
+    "delta_paid_cents": ("delta_paid_cents", "total_paid_delta_cents", "total_delta_paid_cents"),
+    "total_paid_delta_cents": ("total_paid_delta_cents", "delta_paid_cents", "total_delta_paid_cents"),
+    "delta_refund_cents": ("delta_refund_cents", "total_refund_delta_cents", "total_delta_refund_cents"),
+    "total_refund_delta_cents": ("total_refund_delta_cents", "delta_refund_cents", "total_delta_refund_cents"),
 }
 
 # Equivalent capability names across Contract v1.0 fixtures and Data Agent tool sets.
@@ -111,8 +117,12 @@ def _match_claim_for_key(claims: list[NormalizedClaim], value_key: str) -> Norma
     return None
 
 
-def _collect_group_claims(claims: list[NormalizedClaim], value_key: str) -> dict[str, Any] | None:
-    """Resolve grouped values either from a dict-valued claim or dimension_key claims."""
+def _collect_group_claims(
+    claims: list[NormalizedClaim],
+    value_key: str,
+    evidence_map: dict[str, NormalizedEvidence] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve grouped values from claims first, or fallback to committed breakdown evidence."""
     direct = _match_claim_for_key(claims, value_key)
     if direct is not None and isinstance(direct.group_values, dict):
         return direct.group_values
@@ -127,11 +137,47 @@ def _collect_group_claims(claims: list[NormalizedClaim], value_key: str) -> dict
                 continue
             if (
                 claim.value_key in aliases
-                or claim.value_key in ("net_delta_cents", "net_cents", "net_sales_cents")
+                or claim.value_key in ("net_delta_cents", "delta_net_cents", "net_cents", "net_sales_cents")
                 or value_key.startswith("channel_")
             ):
                 grouped[str(dim_val)] = claim.value
-    return grouped if grouped else None
+    if grouped:
+        return grouped
+
+    # Fallback: read committed succeeded in-run channel breakdown evidence (e.g. breakdown_by_dimension)
+    if evidence_map:
+        want_delta = "delta" in value_key
+        want_dim = "channel" if value_key.startswith("channel_") else None
+        for ev in evidence_map.values():
+            if not (ev.tool_succeeded and ev.tool_executed):
+                continue
+            if _canon_tool(ev.tool_name or "") != "inspect_breakdown":
+                continue
+            ev_dim = ev.values.get("dimension") or (ev.dimensions[0] if ev.dimensions else None)
+            if want_dim is not None and ev_dim != want_dim:
+                continue
+            rows = ev.values.get("groups")
+            if not isinstance(rows, list) or not rows:
+                continue
+            extracted: dict[str, Any] = {}
+            val_candidates = (
+                ("delta_net_cents", "net_delta_cents")
+                if want_delta
+                else ("current_net_cents", "net_cents", "net_sales_cents")
+            )
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                gkey = row.get("group_key") or (row.get(want_dim) if want_dim else None) or row.get("channel")
+                if gkey is None:
+                    continue
+                for vfield in val_candidates:
+                    if vfield in row:
+                        extracted[str(gkey)] = row[vfield]
+                        break
+            if extracted:
+                return extracted
+    return None
 
 
 def _evidence_lookup_value(
@@ -230,6 +276,7 @@ def _collect_reasons(assertions: list[AssertionResult]) -> list[str]:
 def _score_result_dimension(
     gold: GoldCaseSpec,
     claims: list[NormalizedClaim],
+    evidence_map: dict[str, NormalizedEvidence] | None = None,
 ) -> DimensionScore:
     assertions: list[AssertionResult] = []
 
@@ -262,7 +309,7 @@ def _score_result_dimension(
 
     for spec in gold.expected_metrics:
         if spec.expected_groups is not None:
-            actual_groups = _collect_group_claims(claims, spec.value_key)
+            actual_groups = _collect_group_claims(claims, spec.value_key, evidence_map=evidence_map)
             if not isinstance(actual_groups, dict):
                 assertions.append(
                     AssertionResult(
@@ -356,6 +403,35 @@ def _score_result_dimension(
                         message=f"Expected null for zero-baseline {spec.value_key!r}, got {claim.value!r}.",
                         expected=None,
                         actual=claim.value,
+                        evidence_id=claim.evidence_id,
+                    )
+                )
+            continue
+
+        if spec.expected_text is not None:
+            actual = claim.value
+            if actual != spec.expected_text:
+                assertions.append(
+                    AssertionResult(
+                        check_id=f"result.text.{spec.value_key}",
+                        dimension="result",
+                        status=DimensionStatus.FAIL,
+                        reason_code="TEXT_CLAIM_MISMATCH",
+                        message=f"Claim {spec.value_key!r} mismatch: expected {spec.expected_text!r}, got {actual!r}.",
+                        expected=spec.expected_text,
+                        actual=actual,
+                        evidence_id=claim.evidence_id,
+                    )
+                )
+            else:
+                assertions.append(
+                    AssertionResult(
+                        check_id=f"result.text.{spec.value_key}",
+                        dimension="result",
+                        status=DimensionStatus.PASS,
+                        message=f"Claim {spec.value_key!r} matched {spec.expected_text!r}.",
+                        expected=spec.expected_text,
+                        actual=actual,
                         evidence_id=claim.evidence_id,
                     )
                 )
@@ -489,7 +565,7 @@ def _score_result_dimension(
         ref_c = _match_claim_for_key(claims, cons.total_refund_delta_key)
 
         channel_deltas: dict[str, int] = {}
-        grp = _collect_group_claims(claims, "channel_net_deltas_cents")
+        grp = _collect_group_claims(claims, "channel_net_deltas_cents", evidence_map=evidence_map)
         if grp:
             for k, v in grp.items():
                 if isinstance(v, int) and not isinstance(v, bool):
@@ -1851,7 +1927,7 @@ def score_run(
     )
     claims = extract_claims(result_obj, terminal_payload)
 
-    result_dim = _score_result_dimension(gold, claims)
+    result_dim = _score_result_dimension(gold, claims, evidence_map=evidence_map)
     evidence_dim, ev_blocks = _score_evidence_dimension(
         ledger,
         gold,

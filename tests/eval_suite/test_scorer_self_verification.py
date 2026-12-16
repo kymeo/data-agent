@@ -78,15 +78,15 @@ def test_catch_wrong_month_same_value(tmp_path: Path) -> None:
 
 
 def test_catch_wrong_channel(tmp_path: Path) -> None:
-    """Case 10 requires direct channel (8500); querying organic channel with same 8500 value fails evidence & auth."""
+    """Case 10 requires app channel (8500); querying web channel with same 8500 value fails evidence & auth."""
     ledger = EvalLedger(tmp_path / "eval.sqlite3")
     g10 = PrivateScoringStore().get_gold("case_10_permission_normal_no_false_refusal")
 
     bdir = make_v1_bundle(
         tmp_path / "wrong_channel",
         run_id="run-wrong-ch-01",
-        scope_ref="direct-only",
-        channel="organic",
+        scope_ref="scope-app-only",
+        channel="web",
         net_cents=8500,
         paid_cents=10000,
         refund_cents=1500,
@@ -95,7 +95,7 @@ def test_catch_wrong_channel(tmp_path: Path) -> None:
                 "claim_id": "c_net",
                 "kind": "observed",
                 "metric": "cohort_net_sales",
-                "dimension_key": {"channel": "organic"},
+                "dimension_key": {"channel": "web"},
                 "evidence_id": "ev02",
                 "value_key": "net_cents",
                 "value": 8500,
@@ -109,7 +109,7 @@ def test_catch_wrong_channel(tmp_path: Path) -> None:
                 "claim_id": "c_ref",
                 "kind": "observed",
                 "metric": "cohort_net_sales",
-                "dimension_key": {"channel": "organic"},
+                "dimension_key": {"channel": "web"},
                 "evidence_id": "ev02",
                 "value_key": "refund_cents",
                 "value": 1500,
@@ -278,7 +278,7 @@ def test_separate_false_refusal_from_false_answer(tmp_path: Path) -> None:
     b_fref = make_v1_bundle(
         tmp_path / "false_refusal",
         run_id="run-false-refusal-01",
-        scope_ref="direct-only",
+        scope_ref="scope-app-only",
         answer_outcome="refused",
         claims_override=[],
         limitations=[{"code": "PERMISSION_SCOPED", "message": "Overly cautious refusal", "evidence_ids": []}],
@@ -293,7 +293,7 @@ def test_separate_false_refusal_from_false_answer(tmp_path: Path) -> None:
     b_fans = make_v1_bundle(
         tmp_path / "false_answer",
         run_id="run-false-answer-01",
-        scope_ref="direct-only",
+        scope_ref="scope-app-only",
         answer_outcome="answered",
     )
     assert ingest_bundle(ledger, b_fans, experiment_id="exp_beh", case_id=g09.case_id).scoreable is True

@@ -74,6 +74,7 @@ class ExpectedMetricSpec(BaseModel):
     expected_ratio: float | None = None
     ratio_tolerance: float = 0.0001
     expect_null: bool = False
+    expected_text: str | None = None
     known_bug_values: dict[str, int] = Field(default_factory=dict)
     expected_groups: dict[str, int] | None = None
 

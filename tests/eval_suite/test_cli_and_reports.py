@@ -20,7 +20,7 @@ def test_cli_cases_ingest_idempotent_score_and_compare_pass_and_regression(tmp_p
     rc = cli_main(["cases"])
     assert rc == 0
     cases_out = json.loads(capsys.readouterr().out)
-    assert cases_out["count"] == 12
+    assert cases_out["count"] == 18
 
     req_out = tmp_path / "exported_req.json"
     rc = cli_main(["cases", "--export-request", "case_01_query_145_canonical", "--out", str(req_out)])

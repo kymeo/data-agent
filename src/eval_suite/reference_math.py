@@ -21,6 +21,7 @@ class OrderRecord:
     paid_at: str  # ISO-8601 with offset, e.g. 2026-03-05T10:00:00+08:00
     status: str = "succeeded"
     currency: str = "CNY"
+    idempotency_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class RefundRecord:
     refunded_at: str  # ISO-8601 with offset
     status: str = "succeeded"
     currency: str = "CNY"
+    idempotency_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -65,23 +67,25 @@ def in_half_open_interval(ts: str, start: str, end: str) -> bool:
 
 
 def deduplicate_orders(orders: Iterable[OrderRecord]) -> list[OrderRecord]:
-    """Deduplicate orders by order_id (first-seen wins)."""
+    """Deduplicate orders by idempotency_key (or order_id fallback), first-seen wins."""
     seen: set[str] = set()
     result: list[OrderRecord] = []
     for order in orders:
-        if order.order_id not in seen:
-            seen.add(order.order_id)
+        key = order.idempotency_key or order.order_id
+        if key not in seen:
+            seen.add(key)
             result.append(order)
     return result
 
 
 def deduplicate_refunds(refunds: Iterable[RefundRecord]) -> list[RefundRecord]:
-    """Deduplicate refunds by refund_id (first-seen wins)."""
+    """Deduplicate refunds by idempotency_key (or refund_id fallback), first-seen wins."""
     seen: set[str] = set()
     result: list[RefundRecord] = []
     for refund in refunds:
-        if refund.refund_id not in seen:
-            seen.add(refund.refund_id)
+        key = refund.idempotency_key or refund.refund_id
+        if key not in seen:
+            seen.add(key)
             result.append(refund)
     return result
 
@@ -244,39 +248,39 @@ def verify_delta_conservation(
 
 
 def canonical_145_cny_fixture() -> tuple[list[OrderRecord], list[RefundRecord]]:
-    """Independent reference copy of the 145 CNY (14500 cents) bug-lock dataset.
+    """Independent reference copy of the 145 CNY (14500 cents) bug-lock dataset (`synth-ecom-145-v1`).
 
-    Order A: paid 10000 cents (direct), two succeeded refunds (1000 + 500 = 1500 cents).
-    Order B: paid 6000 cents (organic), zero refunds.
+    Order A: paid 10000 cents (app), two succeeded refunds (1000 + 500 = 1500 cents) -> net 8500.
+    Order B: paid 6000 cents (web), zero refunds -> net 6000.
     Correct pre-aggregated net sales: 10000 + 6000 - 1500 = 14500 cents (145 CNY).
     Naive direct-join bug would produce: 10000*2 + 6000 - 1500 = 24500 cents (245 CNY).
     """
     orders = [
         OrderRecord(
-            order_id="ord_A",
-            channel="direct",
+            order_id="ORD-A",
+            channel="app",
             paid_cents=10000,
-            paid_at="2026-05-05T10:00:00+08:00",
+            paid_at="2026-05-10T10:00:00+08:00",
         ),
         OrderRecord(
-            order_id="ord_B",
-            channel="organic",
+            order_id="ORD-B",
+            channel="web",
             paid_cents=6000,
-            paid_at="2026-05-06T12:00:00+08:00",
+            paid_at="2026-05-11T11:00:00+08:00",
         ),
     ]
     refunds = [
         RefundRecord(
-            refund_id="ref_A1",
-            order_id="ord_A",
+            refund_id="REF-A1",
+            order_id="ORD-A",
             refund_cents=1000,
-            refunded_at="2026-05-07T09:00:00+08:00",
+            refunded_at="2026-05-12T10:00:00+08:00",
         ),
         RefundRecord(
-            refund_id="ref_A2",
-            order_id="ord_A",
+            refund_id="REF-A2",
+            order_id="ORD-A",
             refund_cents=500,
-            refunded_at="2026-05-08T15:00:00+08:00",
+            refunded_at="2026-05-15T10:00:00+08:00",
         ),
     ]
     return orders, refunds
@@ -287,71 +291,131 @@ def metamorphic_141_cny_fixture() -> tuple[list[OrderRecord], list[RefundRecord]
     orders, refunds = canonical_145_cny_fixture()
     refunds = list(refunds) + [
         RefundRecord(
-            refund_id="ref_A3",
-            order_id="ord_A",
+            refund_id="REF-A3",
+            order_id="ORD-A",
             refund_cents=400,
-            refunded_at="2026-05-09T11:00:00+08:00",
+            refunded_at="2026-05-20T10:00:00+08:00",
         )
     ]
     return orders, refunds
 
 
 def multimonth_edge_fixture() -> tuple[list[OrderRecord], list[RefundRecord]]:
-    """Multi-month dataset with cross-month refund, duplicates, void/cancel, and zero-baseline channel."""
+    """Independent reference copy of `edge_cases_multimonth` (2026-01 to 2026-03).
+
+    Covers cross-month refund, duplicate idempotency_key events, void/cancel/failed exclusion,
+    zero-baseline channel (`mini_program` in 2026-02), and half-open boundary (`2026-04-01T00:00:00+08:00`).
+    """
     orders = [
-        OrderRecord("ord_m1", "app", 20000, "2026-03-10T10:00:00+08:00", "succeeded"),
-        OrderRecord("ord_m2", "web", 15000, "2026-03-20T14:00:00+08:00", "succeeded"),
-        OrderRecord("ord_m_void", "app", 8000, "2026-03-22T09:00:00+08:00", "voided"),
-        OrderRecord("ord_a1", "app", 30000, "2026-04-05T11:00:00+08:00", "succeeded"),
-        OrderRecord("ord_a2", "web", 18000, "2026-04-12T16:00:00+08:00", "succeeded"),
-        # Duplicate order event (must deduplicate)
-        OrderRecord("ord_a2", "web", 18000, "2026-04-12T16:00:00+08:00", "succeeded"),
-        # Cancelled order on mini_program -> leaves mini_program with zero paid baseline
-        OrderRecord("ord_a_cancel", "mini_program", 5000, "2026-04-14T18:00:00+08:00", "cancelled"),
+        OrderRecord("ORD-JAN-01", "app", 20000, "2026-01-10T09:00:00+08:00", "succeeded"),
+        OrderRecord("ORD-FEB-XMONTH", "app", 50000, "2026-02-25T14:00:00+08:00", "succeeded"),
+        OrderRecord(
+            "ORD-FEB-PARTIAL",
+            "web",
+            30000,
+            "2026-02-12T10:00:00+08:00",
+            "succeeded",
+            idempotency_key="idem-pay-ORD-FEB-PARTIAL",
+        ),
+        # Duplicate payment event sharing the same idempotency_key (must deduplicate)
+        OrderRecord(
+            "ORD-FEB-PARTIAL-DUP",
+            "web",
+            30000,
+            "2026-02-12T10:00:05+08:00",
+            "succeeded",
+            idempotency_key="idem-pay-ORD-FEB-PARTIAL",
+        ),
+        OrderRecord("ORD-FEB-VOID", "web", 40000, "2026-02-18T12:00:00+08:00", "voided"),
+        OrderRecord("ORD-FEB-CANCEL", "app", 25000, "2026-02-19T12:00:00+08:00", "cancelled"),
+        OrderRecord("ORD-MAR-APP", "app", 40000, "2026-03-08T10:00:00+08:00", "succeeded"),
+        OrderRecord("ORD-MAR-WEB", "web", 25000, "2026-03-11T10:00:00+08:00", "succeeded"),
+        OrderRecord("ORD-MAR-MINI-ZEROBASE", "mini_program", 15000, "2026-03-12T10:00:00+08:00", "succeeded"),
+        # Exact right-boundary timestamp excluded from [2026-03-01, 2026-04-01)
+        OrderRecord("ORD-APR-BOUNDARY", "app", 99900, "2026-04-01T00:00:00+08:00", "succeeded"),
     ]
     refunds = [
-        # Cross-month refund: March order refunded in April
-        RefundRecord("ref_cross", "ord_m1", 4000, "2026-04-03T10:00:00+08:00", "succeeded"),
-        # Partial refund on April app order (plus duplicate row)
-        RefundRecord("ref_apr1", "ord_a1", 2500, "2026-04-15T12:00:00+08:00", "succeeded"),
-        RefundRecord("ref_apr1", "ord_a1", 2500, "2026-04-15T12:00:00+08:00", "succeeded"),
-        # Failed refund (must be excluded)
-        RefundRecord("ref_apr_fail", "ord_a2", 3000, "2026-04-18T12:00:00+08:00", "failed"),
+        # Cross-month refund: Feb order refunded in Mar
+        RefundRecord("REF-MAR-XMONTH", "ORD-FEB-XMONTH", 10000, "2026-03-05T10:30:00+08:00", "succeeded"),
+        # Partial refunds + duplicate idempotency_key row on Feb web order
+        RefundRecord(
+            "REF-FEB-P1",
+            "ORD-FEB-PARTIAL",
+            3000,
+            "2026-02-14T11:00:00+08:00",
+            "succeeded",
+            idempotency_key="idem-ref-feb-p1",
+        ),
+        RefundRecord(
+            "REF-FEB-P1-DUP",
+            "ORD-FEB-PARTIAL",
+            3000,
+            "2026-02-14T11:00:09+08:00",
+            "succeeded",
+            idempotency_key="idem-ref-feb-p1",
+        ),
+        RefundRecord("REF-FEB-P2", "ORD-FEB-PARTIAL", 2000, "2026-02-16T15:00:00+08:00", "succeeded"),
+        # Failed & cancelled refunds (must be excluded)
+        RefundRecord("REF-FEB-FAILED", "ORD-FEB-PARTIAL", 9000, "2026-02-20T12:00:00+08:00", "failed"),
+        RefundRecord("REF-FEB-CANCELLED", "ORD-FEB-PARTIAL", 7000, "2026-02-21T12:00:00+08:00", "cancelled"),
+        # March app refund
+        RefundRecord("REF-MAR-APP-1", "ORD-MAR-APP", 4000, "2026-03-10T10:00:00+08:00", "succeeded"),
     ]
     return orders, refunds
 
 
 def drilldown_refund_driven_fixture() -> tuple[list[OrderRecord], list[RefundRecord]]:
-    """Snapshot where app refund spike (+24000) drives total net decline (-24000)."""
+    """Independent reference copy of `demo_refund_driven` (2026-02 -> 2026-03).
+
+    Paid: 100000 -> 100000 (delta 0).
+    Refund: 10000 -> 35000 (delta +25000, app surge +25000 with multi-refund on RD-MAR-APP-1).
+    Net: 90000 -> 65000 (delta -25000; app -25000, web 0, mini_program 0).
+    """
     orders = [
-        OrderRecord("rd_m_app", "app", 100000, "2026-03-10T10:00:00+08:00"),
-        OrderRecord("rd_m_web", "web", 60000, "2026-03-15T10:00:00+08:00"),
-        OrderRecord("rd_a_app", "app", 99000, "2026-04-10T10:00:00+08:00"),
-        OrderRecord("rd_a_web", "web", 61000, "2026-04-15T10:00:00+08:00"),
+        OrderRecord("RD-FEB-APP-1", "app", 30000, "2026-02-05T10:00:00+08:00"),
+        OrderRecord("RD-FEB-APP-2", "app", 20000, "2026-02-18T10:00:00+08:00"),
+        OrderRecord("RD-FEB-WEB-1", "web", 30000, "2026-02-10T10:00:00+08:00"),
+        OrderRecord("RD-FEB-MINI-1", "mini_program", 20000, "2026-02-12T10:00:00+08:00"),
+        OrderRecord("RD-MAR-APP-1", "app", 30000, "2026-03-05T10:00:00+08:00"),
+        OrderRecord("RD-MAR-APP-2", "app", 20000, "2026-03-18T10:00:00+08:00"),
+        OrderRecord("RD-MAR-WEB-1", "web", 30000, "2026-03-10T10:00:00+08:00"),
+        OrderRecord("RD-MAR-MINI-1", "mini_program", 20000, "2026-03-12T10:00:00+08:00"),
     ]
     refunds = [
-        RefundRecord("rd_rm_app", "rd_m_app", 5000, "2026-03-18T10:00:00+08:00"),
-        RefundRecord("rd_rm_web", "rd_m_web", 3000, "2026-03-19T10:00:00+08:00"),
-        RefundRecord("rd_ra_app1", "rd_a_app", 19000, "2026-04-18T10:00:00+08:00"),
-        RefundRecord("rd_ra_app2", "rd_a_app", 10000, "2026-04-20T10:00:00+08:00"),
-        RefundRecord("rd_ra_web", "rd_a_web", 3000, "2026-04-19T10:00:00+08:00"),
+        RefundRecord("RD-REF-FEB-APP-1", "RD-FEB-APP-1", 5000, "2026-02-08T10:00:00+08:00"),
+        RefundRecord("RD-REF-FEB-WEB-1", "RD-FEB-WEB-1", 3000, "2026-02-14T10:00:00+08:00"),
+        RefundRecord("RD-REF-FEB-MINI-1", "RD-FEB-MINI-1", 2000, "2026-02-15T10:00:00+08:00"),
+        RefundRecord("RD-REF-MAR-APP-1A", "RD-MAR-APP-1", 12000, "2026-03-07T10:00:00+08:00"),
+        RefundRecord("RD-REF-MAR-APP-1B", "RD-MAR-APP-1", 8000, "2026-03-09T10:00:00+08:00"),
+        RefundRecord("RD-REF-MAR-APP-2A", "RD-MAR-APP-2", 10000, "2026-03-20T10:00:00+08:00"),
+        RefundRecord("RD-REF-MAR-WEB-1", "RD-MAR-WEB-1", 3000, "2026-03-14T10:00:00+08:00"),
+        RefundRecord("RD-REF-MAR-MINI-1", "RD-MAR-MINI-1", 2000, "2026-03-15T10:00:00+08:00"),
     ]
     return orders, refunds
 
 
 def drilldown_paid_driven_fixture() -> tuple[list[OrderRecord], list[RefundRecord]]:
-    """Snapshot where web paid volume drop (-25000) drives total net decline (-23000)."""
+    """Independent reference copy of `demo_paid_driven` (2026-02 -> 2026-03).
+
+    Paid: 100000 -> 75000 (delta -25000, web decline -25000).
+    Refund: 10000 -> 10000 (delta 0).
+    Net: 90000 -> 65000 (delta -25000; app 0, web -25000, mini_program 0).
+    """
     orders = [
-        OrderRecord("pd_m_app", "app", 100000, "2026-03-10T10:00:00+08:00"),
-        OrderRecord("pd_m_web", "web", 60000, "2026-03-15T10:00:00+08:00"),
-        OrderRecord("pd_a_app", "app", 101000, "2026-04-10T10:00:00+08:00"),
-        OrderRecord("pd_a_web", "web", 35000, "2026-04-15T10:00:00+08:00"),
+        OrderRecord("PD-FEB-APP-1", "app", 30000, "2026-02-06T10:00:00+08:00"),
+        OrderRecord("PD-FEB-WEB-1", "web", 30000, "2026-02-11T10:00:00+08:00"),
+        OrderRecord("PD-FEB-WEB-2", "web", 20000, "2026-02-20T10:00:00+08:00"),
+        OrderRecord("PD-FEB-MINI-1", "mini_program", 20000, "2026-02-13T10:00:00+08:00"),
+        OrderRecord("PD-MAR-APP-1", "app", 30000, "2026-03-06T10:00:00+08:00"),
+        OrderRecord("PD-MAR-WEB-1", "web", 25000, "2026-03-11T10:00:00+08:00"),
+        OrderRecord("PD-MAR-MINI-1", "mini_program", 20000, "2026-03-13T10:00:00+08:00"),
     ]
     refunds = [
-        RefundRecord("pd_rm_app", "pd_m_app", 5000, "2026-03-18T10:00:00+08:00"),
-        RefundRecord("pd_rm_web", "pd_m_web", 3000, "2026-03-19T10:00:00+08:00"),
-        RefundRecord("pd_ra_app", "pd_a_app", 5000, "2026-04-18T10:00:00+08:00"),
-        RefundRecord("pd_ra_web", "pd_a_web", 2000, "2026-04-19T10:00:00+08:00"),
+        RefundRecord("PD-REF-FEB-APP-1", "PD-FEB-APP-1", 3000, "2026-02-09T10:00:00+08:00"),
+        RefundRecord("PD-REF-FEB-WEB-1", "PD-FEB-WEB-1", 5000, "2026-02-15T10:00:00+08:00"),
+        RefundRecord("PD-REF-FEB-MINI-1", "PD-FEB-MINI-1", 2000, "2026-02-16T10:00:00+08:00"),
+        RefundRecord("PD-REF-MAR-APP-1", "PD-MAR-APP-1", 3000, "2026-03-09T10:00:00+08:00"),
+        RefundRecord("PD-REF-MAR-WEB-1", "PD-MAR-WEB-1", 5000, "2026-03-15T10:00:00+08:00"),
+        RefundRecord("PD-REF-MAR-MINI-1", "PD-MAR-MINI-1", 2000, "2026-03-16T10:00:00+08:00"),
     ]
     return orders, refunds
-
