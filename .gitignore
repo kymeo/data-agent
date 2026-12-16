@@ -13,17 +13,20 @@ dist/
 .coverage
 htmlcov/
 
-# Local secrets & environment
+# Local secrets & environment (keep .env.example tracked)
 .env
 .env.*
+!.env.example
 
-# Generated local artifacts & temp outputs
+# Generated local artifacts, logs & runtime DBs
 *.sqlite
 *.sqlite3
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
+*.log
+logs/
 out/
 tmp/
 .tmp/
