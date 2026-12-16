@@ -9,6 +9,7 @@
 - **真实模型门禁**：本地暂缺 LLM API Key；先完备 `live_model` 与 `bare_sql` 实现、`.env.example` 与单测，严禁 mock 冒充真模型成绩，待补 Key 后真跑 A/B/C 对比并写入 `docs/compare_report.html`。
 - **小步原子提交**：每片 TDD 红绿过测（`uv run pytest -q`）且 `git diff --cached` 干净后立即单切提交；Conventional Commits 单行 ≤ 50 字符，无句号（`feat/fix/refactor/test/docs/chore`）。
 - **跨机零摩擦**：入库 `AGENTS.md`、`.k/`、`uv.lock`、`.env.example`、`.gitignore`；禁写死本机绝对路径；全文本 UTF-8 无 BOM + LF；禁 `.env`/Key/本地库/`.venv` 入库；阶段收尾刷新 `handoff.md`（≤ 25 行）。
+- **职业档案同步（career-vault）**：验收里程碑完成后先读 `career-vault/AGENTS.md`，仅更新 `projects/data-agent.md`、`projects/README.md`、`evidence/claims-ledger.json`、`resume/status.md`（禁动 `resume/current/`、禁绝对路径/`.k/active/`/Key/前雇主未公开数据/未实测数据），独立小步提交。
 
 ## 3. 不变量与高危红线
 - **数据/金额**：整数分 + ISO 币种，按订单预聚合退款（145 元 vs 朴素 JOIN 245 元），`delta_net == delta_paid - delta_refund` 且渠道增幅守恒；`html_report.py` 统一用 `Money.format_yuan()`。
