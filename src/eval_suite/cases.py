@@ -76,6 +76,7 @@ class PublicCaseStore:
         *,
         request_id: str | None = None,
         run_id: str | None = None,
+        execution_mode: str | None = None,
     ) -> dict:
         """Export a strictly sanitized Contract v1.0 SUT request payload containing ZERO gold metadata."""
         case = self.get_case(case_id)
@@ -84,6 +85,8 @@ class PublicCaseStore:
             payload["request_id"] = request_id
         if run_id is not None:
             payload["run_id"] = run_id
+        if execution_mode is not None:
+            payload["execution_mode"] = execution_mode
         return payload
 
 

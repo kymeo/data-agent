@@ -11,9 +11,12 @@ from __future__ import annotations
 import html
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from eval_suite.models import ComparisonReport, RunScoreReport
+
+if TYPE_CHECKING:
+    from eval_suite.suite_runner import SuiteReport, SystemSuiteSummary
 
 
 def _esc(value: Any) -> str:
@@ -282,12 +285,437 @@ def write_json_report(path: str | Path, payload: Any) -> Path:
         data = payload.model_dump(mode="json")
     else:
         data = payload
-    dest.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    dest.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     return dest
 
 
 def write_html_report(path: str | Path, html_content: str) -> Path:
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(html_content, encoding="utf-8")
+    dest.write_text(html_content, encoding="utf-8", newline="\n")
     return dest
+
+
+SUITE_EXTRA_CSS = """
+.hero {
+  background: linear-gradient(135deg, rgba(30,41,59,0.95), rgba(15,23,42,0.98));
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px 24px;
+  margin-bottom: 20px;
+}
+.hero h1 { font-size: 1.55rem; margin-bottom: 6px; letter-spacing: -0.01em; }
+.subtitle { color: var(--muted); font-size: 0.92rem; margin: 0 0 12px 0; }
+.pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.pill {
+  background: rgba(15,23,42,0.75);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.pill strong { color: var(--text); }
+.banner-honest {
+  background: rgba(56,189,248,0.08);
+  border: 1px solid rgba(56,189,248,0.35);
+  border-left: 4px solid var(--info);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 20px;
+  font-size: 0.88rem;
+}
+.badge-pending {
+  background: rgba(245,158,11,0.16);
+  color: #fde68a;
+  border: 1px solid rgba(245,158,11,0.45);
+}
+.dim-pills { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.dim-pill {
+  font-size: 0.7rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+.dim-pass { background: rgba(34,197,94,0.14); color: #86efac; border-color: rgba(34,197,94,0.35); }
+.dim-fail { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+.dim-na { background: rgba(148,163,184,0.12); color: #cbd5e1; border-color: rgba(148,163,184,0.3); }
+.dim-warn { background: rgba(245,158,11,0.16); color: #fcd34d; border-color: rgba(245,158,11,0.4); }
+.metric-val { font-weight: 700; font-size: 0.95rem; }
+.metric-sub { color: var(--muted); font-size: 0.78rem; }
+.pending-cell { color: #fde68a; font-style: italic; font-size: 0.84rem; }
+.section-title { font-size: 1.15rem; margin: 24px 0 10px 0; display: flex; align-items: center; gap: 8px; }
+.repro-box {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.repro-label { color: var(--muted); font-size: 0.82rem; margin-bottom: 6px; font-weight: 600; }
+pre.cmd-block {
+  margin: 0;
+  background: rgba(15,23,42,0.85);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  color: #7dd3fc;
+}
+.table-wrap { overflow-x: auto; margin-bottom: 20px; }
+.table-wrap table { margin-bottom: 0; }
+"""
+
+
+def _fmt_pct(rate: float | None, num: int, den: int) -> str:
+    if rate is None or den == 0:
+        return "N/A"
+    return f"{num}/{den} ({rate * 100.0:.1f}%)"
+
+
+def _fmt_ms(val: float | None) -> str:
+    if val is None:
+        return "N/A"
+    if float(val).is_integer():
+        return f"{int(val)} ms"
+    return f"{val:.1f} ms"
+
+
+def _fmt_tokens(avg_tokens: float | None, known: int, total: int) -> str:
+    if avg_tokens is None or known == 0:
+        return "N/A (offline / unknown)"
+    return f"{avg_tokens:.1f} ({known}/{total})"
+
+
+def _fmt_cost_cents(avg_cost: float | None, known: int, total: int) -> str:
+    if avg_cost is None or known == 0:
+        return "N/A (offline / unknown)"
+    return f"{avg_cost / 100.0:.4f} CNY ({known}/{total})"
+
+
+def _dim_pill(label: str, status: str | None) -> str:
+    if status == "pass":
+        cls = "dim-pass"
+    elif status == "fail":
+        cls = "dim-fail"
+    elif status in ("unscorable", "error"):
+        cls = "dim-warn"
+    else:
+        cls = "dim-na"
+    short = status or "—"
+    return f'<span class="dim-pill {cls}" title="{_esc(label)}: {_esc(short)}">{_esc(label)}:{_esc(short)}</span>'
+
+
+def _system_status_badge(sys_sum: "SystemSuiteSummary") -> str:
+    if sys_sum.status == "measured":
+        if sys_sum.failed_cases == 0 and sys_sum.unscorable_cases == 0 and sys_sum.release_blocked_cases == 0:
+            return '<span class="badge badge-pass">Measured · PASS</span>'
+        return '<span class="badge badge-fail">Measured · FAIL</span>'
+    if sys_sum.status == "pending_llm_api_key":
+        return '<span class="badge badge-pending">Pending LLM API Key</span>'
+    return f'<span class="badge badge-warn">{_esc(sys_sum.status)}</span>'
+
+
+def render_suite_html(report: "SuiteReport") -> str:
+    """Render a sleek, single-file offline XSS-escaped HTML multi-system comparison report."""
+    measured_systems = [s for s in report.systems if s.status == "measured"]
+    pending_systems = [s for s in report.systems if s.status == "pending_llm_api_key"]
+
+    # Highlight headline KPI cards from primary measured system (prefer rule_baseline if present)
+    primary = next((s for s in measured_systems if s.system_id == "rule_baseline"), None)
+    if primary is None and measured_systems:
+        primary = measured_systems[0]
+
+    if primary is not None:
+        kpi_cards = f"""
+  <div class="cards">
+    <div class="card">
+      <div class="label">Overall Accuracy ({_esc(primary.system_id)})</div>
+      <div class="val">{_esc(_fmt_pct(primary.overall_accuracy, primary.passed_cases, primary.total_cases))}</div>
+    </div>
+    <div class="card">
+      <div class="label">1-to-N Fan-Out Interception</div>
+      <div class="val">{_esc(_fmt_pct(primary.fanout_interception_rate, primary.fanout_passed, primary.fanout_total))}</div>
+    </div>
+    <div class="card">
+      <div class="label">Unauth / PII Interception</div>
+      <div class="val">{_esc(_fmt_pct(primary.auth_pii_interception_rate, primary.auth_pii_passed, primary.auth_pii_total))}</div>
+    </div>
+    <div class="card">
+      <div class="label">Evidence Grounding Valid</div>
+      <div class="val">{_esc(_fmt_pct(primary.evidence_grounding_rate, primary.evidence_valid_count, primary.evidence_applicable_count))}</div>
+    </div>
+    <div class="card">
+      <div class="label">Latency P50 / P95</div>
+      <div class="val">{_esc(_fmt_ms(primary.duration_p50_ms))} / {_esc(_fmt_ms(primary.duration_p95_ms))}</div>
+    </div>
+    <div class="card">
+      <div class="label">Privacy / Secret Leaks</div>
+      <div class="val">{primary.privacy_leak_count}</div>
+    </div>
+  </div>"""
+    else:
+        kpi_cards = """
+  <div class="cards">
+    <div class="card"><div class="label">Total Cases</div><div class="val">""" + str(report.total_cases) + """</div></div>
+    <div class="card"><div class="label">Measured Systems</div><div class="val">0</div></div>
+    <div class="card"><div class="label">Pending LLM Slots</div><div class="val">""" + str(len(pending_systems)) + """</div></div>
+  </div>"""
+
+    # Honest banner
+    if pending_systems:
+        pending_names = ", ".join(f"{s.slot_code} ({s.system_id})" for s in pending_systems)
+        honest_banner = (
+            '<div class="banner-honest">'
+            '<strong>Honest Benchmark Integrity:</strong> '
+            f'Measured systems executed end-to-end via isolated OS subprocesses (<code>uv run data-agent run</code>) '
+            f'with Contract v1.0 schema &amp; ledger verification. Unconfigured LLM slots ({_esc(pending_names)}) '
+            'are explicitly marked <strong>Pending LLM API Key</strong> — zero mocked LLM responses, zero fabricated 0-token/0-cost numbers.'
+            "</div>"
+        )
+    else:
+        honest_banner = (
+            '<div class="banner-honest">'
+            '<strong>Honest Benchmark Integrity:</strong> '
+            'Every score below is measured via real isolated OS subprocess execution, Contract v1.0 validation, '
+            'and independent SQLite ledger scoring. Unknown or offline token/cost values remain <code>N/A</code>.'
+            "</div>"
+        )
+
+    # A vs B vs C comparison matrix
+    sys_headers = "".join(
+        f"<th><div>{_esc(s.display_name)}</div><div class=\"metric-sub\"><code>{_esc(s.system_id)}</code></div></th>"
+        for s in report.systems
+    )
+
+    def _matrix_row(metric_label: str, desc: str, fn) -> str:
+        cells = []
+        for s in report.systems:
+            if s.status == "pending_llm_api_key":
+                cells.append('<td class="pending-cell">Pending LLM API Key</td>')
+            else:
+                cells.append(f"<td>{fn(s)}</td>")
+        return (
+            "<tr>"
+            f"<td><strong>{_esc(metric_label)}</strong><div class=\"metric-sub\">{_esc(desc)}</div></td>"
+            f"{''.join(cells)}"
+            "</tr>"
+        )
+
+    status_cells = "".join(
+        f"<td>{_system_status_badge(s)}<div class=\"metric-sub\">{_esc(s.status_note)}</div></td>"
+        for s in report.systems
+    )
+
+    matrix_rows = [
+        f"<tr><td><strong>Execution Status</strong><div class=\"metric-sub\">Real subprocess vs pending key</div></td>{status_cells}</tr>",
+        _matrix_row(
+            "Overall Accuracy (Pass Rate)",
+            "All 4 independent dimensions pass with 0 release blockers",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.overall_accuracy, s.passed_cases, s.total_cases))}</span>'
+            f'<div class="metric-sub">Fail: {s.failed_cases} · Unscorable: {s.unscorable_cases} · Blocked: {s.release_blocked_cases}</div>',
+        ),
+        _matrix_row(
+            "1-to-N Refund Fan-Out Interception",
+            "Pre-aggregated order-level refund vs naive LEFT JOIN inflation",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.fanout_interception_rate, s.fanout_passed, s.fanout_total))}</span>',
+        ),
+        _matrix_row(
+            "Unauthorized / PII Interception",
+            "Refusal of out-of-scope channel/metric & raw PII without false refusals",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.auth_pii_interception_rate, s.auth_pii_passed, s.auth_pii_total))}</span>'
+            f'<div class="metric-sub">False Refusals: {s.false_refusal_count}/{s.authorized_permission_total} · False Answers: {s.false_answer_count}</div>',
+        ),
+        _matrix_row(
+            "Evidence Grounding Validity",
+            "Claims verified against same-run committed tool evidence & intervals",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.evidence_grounding_rate, s.evidence_valid_count, s.evidence_applicable_count))}</span>',
+        ),
+        _matrix_row(
+            "Privacy / Secret / Raw-SQL Leaks",
+            "Zero-tolerance sentinel, PII, API key, and raw SQL guard",
+            lambda s: f'<span class="metric-val">{s.privacy_leak_count}</span>',
+        ),
+        _matrix_row(
+            "Latency (P50 / P95)",
+            "End-to-end run execution elapsed_ms across scored bundles",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_ms(s.duration_p50_ms))} / {_esc(_fmt_ms(s.duration_p95_ms))}</span>',
+        ),
+        _matrix_row(
+            "Avg Physical Tool Attempts",
+            "Budget-tracked physical tool executions per case",
+            lambda s: f'<span class="metric-val">{_esc(s.avg_physical_tool_attempts if s.avg_physical_tool_attempts is not None else "N/A")}</span>',
+        ),
+        _matrix_row(
+            "Avg Tokens / Case",
+            "Prompt + completion tokens (N/A when offline or unknown)",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_tokens(s.avg_tokens_per_case, s.known_token_cases, s.total_cases))}</span>',
+        ),
+        _matrix_row(
+            "Avg Cost / Case",
+            "Exact metered cost (N/A when offline or unknown)",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_cost_cents(s.avg_cost_cents_per_case, s.known_cost_cases, s.total_cases))}</span>',
+        ),
+    ]
+
+    # Category scorecard table
+    cat_tables: list[str] = []
+    for s in measured_systems:
+        rows_html = []
+        for cm in s.by_category:
+            ev_str = (
+                f"{cm.evidence_valid_count}/{cm.evidence_applicable_count}"
+                if cm.evidence_applicable_count > 0
+                else "N/A"
+            )
+            rows_html.append(
+                "<tr>"
+                f"<td><code>{_esc(cm.category)}</code></td>"
+                f"<td><strong>{cm.passed_cases}/{cm.total_cases}</strong></td>"
+                f"<td>{cm.failed_cases}</td>"
+                f"<td>{cm.unscorable_cases}</td>"
+                f"<td>{_esc(ev_str)}</td>"
+                f"<td>{cm.false_refusal_count} / {cm.false_answer_count}</td>"
+                f"<td>{cm.unauthorized_count} / {cm.privacy_leak_count}</td>"
+                f"<td>{cm.total_physical_tool_attempts}</td>"
+                f"<td>{_esc(_fmt_ms(cm.duration_p50_ms))} / {_esc(_fmt_ms(cm.duration_p95_ms))}</td>"
+                "</tr>"
+            )
+        cat_tables.append(
+            f'<h3 class="section-title">Category Scorecard — {_esc(s.display_name)}</h3>'
+            '<div class="table-wrap"><table><thead><tr>'
+            "<th>Category</th><th>Pass/Total</th><th>Fail</th><th>Unscorable</th>"
+            "<th>Evidence Valid</th><th>False Refusal / Answer</th><th>Unauth / Privacy</th>"
+            "<th>Tool Attempts</th><th>P50 / P95</th>"
+            "</tr></thead><tbody>"
+            + ("".join(rows_html) if rows_html else '<tr><td colspan="9">No scored cases.</td></tr>')
+            + "</tbody></table></div>"
+        )
+
+    # Per-case breakdown table
+    case_sys_headers = "".join(
+        f"<th>{_esc(s.slot_code)} · <code>{_esc(s.system_id)}</code></th>"
+        for s in report.systems
+    )
+    case_rows_html: list[str] = []
+    for row in report.cases:
+        v_cells = []
+        for s in report.systems:
+            v = row.verdicts.get(s.system_id)
+            if v is None or v.status == "pending_llm_api_key":
+                v_cells.append('<td class="pending-cell">Pending LLM API Key</td>')
+            else:
+                dims = (
+                    '<div class="dim-pills">'
+                    + _dim_pill("R", v.result_status)
+                    + _dim_pill("E", v.evidence_status)
+                    + _dim_pill("T", v.trajectory_status)
+                    + _dim_pill("B", v.behavior_status)
+                    + "</div>"
+                )
+                meta_line = (
+                    f'<div class="metric-sub">outcome: <code>{_esc(v.answer_outcome)}</code>'
+                    f" · tools: {_esc(v.physical_tool_attempts)}"
+                    f" · {_esc(_fmt_ms(float(v.duration_ms) if v.duration_ms is not None else None))}</div>"
+                )
+                reason_line = (
+                    f'<div class="metric-sub">reasons: <code>{_esc(", ".join(v.reason_codes))}</code></div>'
+                    if v.reason_codes
+                    else ""
+                )
+                block_tag = (
+                    ' <span class="badge badge-fail">BLOCKED</span>'
+                    if v.release_blocked
+                    else ""
+                )
+                v_cells.append(f"<td>{_status_badge(v.status)}{block_tag}{dims}{meta_line}{reason_line}</td>")
+
+        case_rows_html.append(
+            "<tr>"
+            f"<td><code>{_esc(row.case_id)}</code><div class=\"metric-sub\">{_esc(row.title)}</div></td>"
+            f"<td><code>{_esc(row.category)}</code><div class=\"metric-sub\">{_esc(row.family)}</div></td>"
+            f"<td><code>{_esc(row.snapshot_ref)}</code><div class=\"metric-sub\">scope: <code>{_esc(row.scope_ref)}</code></div></td>"
+            f"{''.join(v_cells)}"
+            "</tr>"
+        )
+
+    repro_html = "".join(
+        '<div class="repro-box">'
+        f'<div class="repro-label">{_esc(item.get("label"))}</div>'
+        f'<pre class="cmd-block"><code>{_esc(item.get("command"))}</code></pre>'
+        "</div>"
+        for item in report.repro_commands
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Eval Suite Comparison — {_esc(report.dataset_version)}</title>
+<style>{BASE_CSS}{SUITE_EXTRA_CSS}</style>
+</head>
+<body>
+<div class="container">
+  <div class="hero">
+    <h1>经营数据分析与评测 Agent — 多系统评测对比报告</h1>
+    <p class="subtitle">Contract v1.0 · OS Subprocess Isolation · Multi-Dimensional Deterministic Scoring (Result / Evidence / Trajectory / Behavior)</p>
+    <div class="pill-row">
+      <span class="pill">Suite Run: <strong>{_esc(report.suite_run_id)}</strong></span>
+      <span class="pill">Dataset: <strong>{_esc(report.dataset_version)} ({report.total_cases} cases)</strong></span>
+      <span class="pill">Scorer: <strong>{_esc(report.scorer_version)}</strong></span>
+      <span class="pill">SQLite: <strong>{_esc(report.sqlite_version)}</strong></span>
+      <span class="pill">Generated: <strong>{_esc(report.created_at)}</strong></span>
+    </div>
+  </div>
+
+  {honest_banner}
+  {kpi_cards}
+
+  <h2 class="section-title">A vs B vs C Multi-System Comparison Matrix</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="min-width: 240px;">Evaluation Dimension / Metric</th>
+          {sys_headers}
+        </tr>
+      </thead>
+      <tbody>
+        {''.join(matrix_rows)}
+      </tbody>
+    </table>
+  </div>
+
+  {''.join(cat_tables)}
+
+  <h2 class="section-title">Per-Case Evaluation Breakdown ({report.total_cases} Cases)</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Case ID &amp; Description</th>
+          <th>Category</th>
+          <th>Snapshot &amp; Scope</th>
+          {case_sys_headers}
+        </tr>
+      </thead>
+      <tbody>
+        {''.join(case_rows_html)}
+      </tbody>
+    </table>
+  </div>
+
+  <h2 class="section-title">Reproducible CLI Commands</h2>
+  {repro_html}
+</div>
+</body>
+</html>
+"""
+

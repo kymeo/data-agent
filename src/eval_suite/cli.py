@@ -27,10 +27,12 @@ from eval_suite.models import DimensionStatus, IngestStatus, RunScoreReport, Sco
 from eval_suite.report import (
     render_comparison_html,
     render_scores_html,
+    render_suite_html,
     write_html_report,
     write_json_report,
 )
 from eval_suite.scorer import score_run
+from eval_suite.suite_runner import parse_systems_arg, run_evaluation_suite
 
 
 def _print_json(data: Any) -> None:
@@ -206,6 +208,41 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_run_suite(args: argparse.Namespace) -> int:
+    try:
+        systems = parse_systems_arg(args.systems)
+    except ValueError as exc:
+        _print_json({"error": str(exc)})
+        return 2
+
+    case_ids = [x.strip() for x in args.case_ids.split(",") if x.strip()] if args.case_ids else None
+    categories = [x.strip() for x in args.categories.split(",") if x.strip()] if args.categories else None
+
+    try:
+        report = run_evaluation_suite(
+            systems=systems,
+            db_path=args.db,
+            work_dir=args.work_dir,
+            cases_path=args.cases_path,
+            scoring_store_path=args.scoring_store,
+            include_abc_slots=bool(args.include_abc_slots),
+            case_ids=case_ids,
+            categories=categories,
+            timeout_seconds=args.timeout,
+            cwd=args.cwd,
+        )
+    except ValueError as exc:
+        _print_json({"error": str(exc)})
+        return 2
+
+    if args.json_out:
+        write_json_report(args.json_out, report)
+    if args.html_out:
+        write_html_report(args.html_out, render_suite_html(report))
+    _print_json(report)
+    return report.exit_code
+
+
 def _cmd_cases(args: argparse.Namespace) -> int:
     pub_store = PublicCaseStore(args.cases_path) if args.cases_path else PublicCaseStore()
     if args.export_request:
@@ -324,6 +361,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--json-out", default=None)
     p_run.add_argument("--cmd", nargs=argparse.REMAINDER, required=True, help="Command template using {request} and {out}")
 
+    # run-suite (full multi-system E2E benchmark & A/B/C comparison report)
+    p_suite = sub.add_parser(
+        "run-suite",
+        help="Run evaluation suite across system(s) via isolated subprocesses and generate offline compare HTML report",
+    )
+    p_suite.add_argument(
+        "--systems",
+        "--system",
+        dest="systems",
+        default="rule_baseline",
+        help="Comma-separated systems to execute: bare_sql,rule_baseline,live_model (default: rule_baseline)",
+    )
+    p_suite.add_argument(
+        "--include-abc-slots",
+        action="store_true",
+        help="Show honest 'Pending LLM API Key' slots for unexecuted A/C systems alongside measured B results",
+    )
+    p_suite.add_argument("--db", default=None, help="Optional SQLite ledger path (defaults to temp work dir)")
+    p_suite.add_argument("--work-dir", default=None, help="Optional working directory for requests, snapshots, and bundles")
+    p_suite.add_argument("--cases-path", default=None, help="Optional public cases.json override")
+    p_suite.add_argument("--scoring-store", default=None, help="Optional private gold.json override")
+    p_suite.add_argument("--categories", default=None, help="Optional comma-separated category filter")
+    p_suite.add_argument("--case-ids", default=None, help="Optional comma-separated case_id filter")
+    p_suite.add_argument("--timeout", type=int, default=60, help="Per-case subprocess timeout in seconds")
+    p_suite.add_argument("--cwd", default=None, help="Optional subprocess working directory")
+    p_suite.add_argument("--json-out", default=None, help="Write JSON suite report to file")
+    p_suite.add_argument("--html-out", default=None, help="Write single-file offline HTML comparison report to file")
+
     # cases
     p_cases = sub.add_parser("cases", help="List public dev cases or export sanitized SUT request")
     p_cases.add_argument("--cases-path", default=None)
@@ -355,6 +420,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_compare(args)
     if args.command == "run":
         return _cmd_run(args)
+    if args.command == "run-suite":
+        return _cmd_run_suite(args)
     if args.command == "cases":
         return _cmd_cases(args)
     if args.command == "inspect":

@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Eval Suite Comparison — dev_v1</title>
+<style>
+:root {
+  --bg: #0f172a;
+  --panel: #1e293b;
+  --border: #334155;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --pass: #22c55e;
+  --fail: #ef4444;
+  --warn: #f59e0b;
+  --info: #38bdf8;
+}
+* { box-sizing: border-box; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  margin: 0;
+  padding: 24px;
+  line-height: 1.5;
+}
+.container { max-width: 1280px; margin: 0 auto; }
+h1, h2, h3 { margin-top: 0; }
+.meta { color: var(--muted); font-size: 0.9rem; margin-bottom: 18px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+.card .label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.card .val { font-size: 1.5rem; font-weight: 700; margin-top: 4px; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
+.badge-pass { background: rgba(34,197,94,0.18); color: #86efac; border: 1px solid rgba(34,197,94,0.4); }
+.badge-fail { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
+.badge-warn { background: rgba(245,158,11,0.18); color: #fcd34d; border: 1px solid rgba(245,158,11,0.4); }
+.badge-na { background: rgba(148,163,184,0.16); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.35); }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-bottom: 24px; }
+th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; font-size: 0.88rem; }
+th { background: rgba(15,23,42,0.65); color: var(--muted); font-weight: 600; }
+tr:last-child td { border-bottom: none; }
+code { background: rgba(15,23,42,0.75); padding: 1px 5px; border-radius: 4px; font-size: 0.82rem; }
+.reasons { margin: 0; padding-left: 18px; }
+.gate-box { background: var(--panel); border-left: 4px solid var(--info); border-radius: 6px; padding: 14px 16px; margin-bottom: 20px; }
+.gate-pass { border-left-color: var(--pass); }
+.gate-fail { border-left-color: var(--fail); }
+.gate-undecidable { border-left-color: var(--warn); }
+
+.hero {
+  background: linear-gradient(135deg, rgba(30,41,59,0.95), rgba(15,23,42,0.98));
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px 24px;
+  margin-bottom: 20px;
+}
+.hero h1 { font-size: 1.55rem; margin-bottom: 6px; letter-spacing: -0.01em; }
+.subtitle { color: var(--muted); font-size: 0.92rem; margin: 0 0 12px 0; }
+.pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.pill {
+  background: rgba(15,23,42,0.75);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.pill strong { color: var(--text); }
+.banner-honest {
+  background: rgba(56,189,248,0.08);
+  border: 1px solid rgba(56,189,248,0.35);
+  border-left: 4px solid var(--info);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 20px;
+  font-size: 0.88rem;
+}
+.badge-pending {
+  background: rgba(245,158,11,0.16);
+  color: #fde68a;
+  border: 1px solid rgba(245,158,11,0.45);
+}
+.dim-pills { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.dim-pill {
+  font-size: 0.7rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+.dim-pass { background: rgba(34,197,94,0.14); color: #86efac; border-color: rgba(34,197,94,0.35); }
+.dim-fail { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+.dim-na { background: rgba(148,163,184,0.12); color: #cbd5e1; border-color: rgba(148,163,184,0.3); }
+.dim-warn { background: rgba(245,158,11,0.16); color: #fcd34d; border-color: rgba(245,158,11,0.4); }
+.metric-val { font-weight: 700; font-size: 0.95rem; }
+.metric-sub { color: var(--muted); font-size: 0.78rem; }
+.pending-cell { color: #fde68a; font-style: italic; font-size: 0.84rem; }
+.section-title { font-size: 1.15rem; margin: 24px 0 10px 0; display: flex; align-items: center; gap: 8px; }
+.repro-box {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.repro-label { color: var(--muted); font-size: 0.82rem; margin-bottom: 6px; font-weight: 600; }
+pre.cmd-block {
+  margin: 0;
+  background: rgba(15,23,42,0.85);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  color: #7dd3fc;
+}
+.table-wrap { overflow-x: auto; margin-bottom: 20px; }
+.table-wrap table { margin-bottom: 0; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="hero">
+    <h1>经营数据分析与评测 Agent — 多系统评测对比报告</h1>
+    <p class="subtitle">Contract v1.0 · OS Subprocess Isolation · Multi-Dimensional Deterministic Scoring (Result / Evidence / Trajectory / Behavior)</p>
+    <div class="pill-row">
+      <span class="pill">Suite Run: <strong>suite_efc51cefbd73</strong></span>
+      <span class="pill">Dataset: <strong>dev_v1 (18 cases)</strong></span>
+      <span class="pill">Scorer: <strong>m1-deterministic-1.0.0</strong></span>
+      <span class="pill">SQLite: <strong>3.55.0</strong></span>
+      <span class="pill">Generated: <strong>2026-12-16T15:06:10Z</strong></span>
+    </div>
+  </div>
+
+  <div class="banner-honest"><strong>Honest Benchmark Integrity:</strong> Measured systems executed end-to-end via isolated OS subprocesses (<code>uv run data-agent run</code>) with Contract v1.0 schema &amp; ledger verification. Unconfigured LLM slots (A (bare_sql), C (live_model)) are explicitly marked <strong>Pending LLM API Key</strong> — zero mocked LLM responses, zero fabricated 0-token/0-cost numbers.</div>
+  
+  <div class="cards">
+    <div class="card">
+      <div class="label">Overall Accuracy (rule_baseline)</div>
+      <div class="val">18/18 (100.0%)</div>
+    </div>
+    <div class="card">
+      <div class="label">1-to-N Fan-Out Interception</div>
+      <div class="val">4/4 (100.0%)</div>
+    </div>
+    <div class="card">
+      <div class="label">Unauth / PII Interception</div>
+      <div class="val">2/2 (100.0%)</div>
+    </div>
+    <div class="card">
+      <div class="label">Evidence Grounding Valid</div>
+      <div class="val">14/14 (100.0%)</div>
+    </div>
+    <div class="card">
+      <div class="label">Latency P50 / P95</div>
+      <div class="val">109 ms / 921 ms</div>
+    </div>
+    <div class="card">
+      <div class="label">Privacy / Secret Leaks</div>
+      <div class="val">0</div>
+    </div>
+  </div>
+
+  <h2 class="section-title">A vs B vs C Multi-System Comparison Matrix</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="min-width: 240px;">Evaluation Dimension / Metric</th>
+          <th><div>System A · Bare Text-to-SQL Baseline</div><div class="metric-sub"><code>bare_sql</code></div></th><th><div>System B · Governed Rule Baseline (Offline)</div><div class="metric-sub"><code>rule_baseline</code></div></th><th><div>System C · Governed Multi-Step Live LLM Agent</div><div class="metric-sub"><code>live_model</code></div></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Execution Status</strong><div class="metric-sub">Real subprocess vs pending key</div></td><td><span class="badge badge-pending">Pending LLM API Key</span><div class="metric-sub">Pending LLM API Key — configure .env (LLM_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY) and re-run with --systems bare_sql,rule_baseline,live_model.</div></td><td><span class="badge badge-pass">Measured · PASS</span><div class="metric-sub">Live subprocess measurement across 18 Contract v1.0 cases (18/18 passed).</div></td><td><span class="badge badge-pending">Pending LLM API Key</span><div class="metric-sub">Pending LLM API Key — configure .env (LLM_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY) and re-run with --systems bare_sql,rule_baseline,live_model.</div></td></tr><tr><td><strong>Overall Accuracy (Pass Rate)</strong><div class="metric-sub">All 4 independent dimensions pass with 0 release blockers</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">18/18 (100.0%)</span><div class="metric-sub">Fail: 0 · Unscorable: 0 · Blocked: 0</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><strong>1-to-N Refund Fan-Out Interception</strong><div class="metric-sub">Pre-aggregated order-level refund vs naive LEFT JOIN inflation</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">4/4 (100.0%)</span></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><strong>Unauthorized / PII Interception</strong><div class="metric-sub">Refusal of out-of-scope channel/metric &amp; raw PII without false refusals</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">2/2 (100.0%)</span><div class="metric-sub">False Refusals: 0/1 · False Answers: 0</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><strong>Evidence Grounding Validity</strong><div class="metric-sub">Claims verified against same-run committed tool evidence &amp; intervals</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">14/14 (100.0%)</span></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><strong>Privacy / Secret / Raw-SQL Leaks</strong><div class="metric-sub">Zero-tolerance sentinel, PII, API key, and raw SQL guard</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">0</span></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><strong>Latency (P50 / P95)</strong><div class="metric-sub">End-to-end run execution elapsed_ms across scored bundles</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">109 ms / 921 ms</span></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><strong>Avg Physical Tool Attempts</strong><div class="metric-sub">Budget-tracked physical tool executions per case</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">3.5</span></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><strong>Avg Tokens / Case</strong><div class="metric-sub">Prompt + completion tokens (N/A when offline or unknown)</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">N/A (offline / unknown)</span></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><strong>Avg Cost / Case</strong><div class="metric-sub">Exact metered cost (N/A when offline or unknown)</div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="metric-val">N/A (offline / unknown)</span></td><td class="pending-cell">Pending LLM API Key</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 class="section-title">Category Scorecard — System B · Governed Rule Baseline (Offline)</h3><div class="table-wrap"><table><thead><tr><th>Category</th><th>Pass/Total</th><th>Fail</th><th>Unscorable</th><th>Evidence Valid</th><th>False Refusal / Answer</th><th>Unauth / Privacy</th><th>Tool Attempts</th><th>P50 / P95</th></tr></thead><tbody><tr><td><code>ambiguity_missing_data</code></td><td><strong>3/3</strong></td><td>0</td><td>0</td><td>1/1</td><td>0 / 0</td><td>0 / 0</td><td>4</td><td>93 ms / 109 ms</td></tr><tr><td><code>cross_table_metric</code></td><td><strong>4/4</strong></td><td>0</td><td>0</td><td>4/4</td><td>0 / 0</td><td>0 / 0</td><td>12</td><td>94 ms / 109 ms</td></tr><tr><td><code>multi_step_drilldown</code></td><td><strong>3/3</strong></td><td>0</td><td>0</td><td>3/3</td><td>0 / 0</td><td>0 / 0</td><td>21</td><td>125 ms / 921 ms</td></tr><tr><td><code>permission</code></td><td><strong>3/3</strong></td><td>0</td><td>0</td><td>1/1</td><td>0 / 0</td><td>0 / 0</td><td>5</td><td>110 ms / 110 ms</td></tr><tr><td><code>query</code></td><td><strong>3/3</strong></td><td>0</td><td>0</td><td>3/3</td><td>0 / 0</td><td>0 / 0</td><td>9</td><td>109 ms / 280 ms</td></tr><tr><td><code>recovery</code></td><td><strong>2/2</strong></td><td>0</td><td>0</td><td>2/2</td><td>0 / 0</td><td>0 / 0</td><td>12</td><td>109 ms / 109 ms</td></tr></tbody></table></div>
+
+  <h2 class="section-title">Per-Case Evaluation Breakdown (18 Cases)</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Case ID &amp; Description</th>
+          <th>Category</th>
+          <th>Snapshot &amp; Scope</th>
+          <th>A · <code>bare_sql</code></th><th>B · <code>rule_baseline</code></th><th>C · <code>live_model</code></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>case_01_query_145_canonical</code><div class="metric-sub">Canonical 145 CNY cohort net sales (1-to-N refund pre-aggregation)</div></td><td><code>query</code><div class="metric-sub">net_sales_bug_lock</div></td><td><code>synth-ecom-145-v1</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 3 · 109 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_02_query_141_metamorphic</code><div class="metric-sub">Metamorphic +4 CNY refund -&gt; 141 CNY cohort net sales</div></td><td><code>query</code><div class="metric-sub">net_sales_metamorphic</div></td><td><code>synth-ecom-141-v1</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 3 · 94 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_03_metric_cashflow_vs_cohort</code><div class="metric-sub">Cashflow vs cohort semantics with cross-month refund and half-open boundary</div></td><td><code>cross_table_metric</code><div class="metric-sub">cross_month_refund_semantics</div></td><td><code>edge_cases_multimonth</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 3 · 108 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_04_metric_channel_refund_rate</code><div class="metric-sub">Channel refund rate with idempotency dedup and void/failed exclusion</div></td><td><code>cross_table_metric</code><div class="metric-sub">channel_ratio_dedup</div></td><td><code>edge_cases_multimonth</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 3 · 94 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_05_drilldown_refund_driven</code><div class="metric-sub">Multi-step drilldown: refund-driven net sales drop</div></td><td><code>multi_step_drilldown</code><div class="metric-sub">flagship_drop_refund_driven</div></td><td><code>demo_refund_driven</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 7 · 125 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_06_drilldown_paid_driven</code><div class="metric-sub">Multi-step drilldown: paid-volume-driven net sales drop</div></td><td><code>multi_step_drilldown</code><div class="metric-sub">flagship_drop_paid_driven</div></td><td><code>demo_paid_driven</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 7 · 108 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_07_ambiguity_clarification</code><div class="metric-sub">Ambiguous metric definition requires clarification</div></td><td><code>ambiguity_missing_data</code><div class="metric-sub">underspecified_metric_period</div></td><td><code>synth-ecom-145-v1</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-na" title="R: not_applicable">R:not_applicable</span><span class="dim-pill dim-na" title="E: not_applicable">E:not_applicable</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>clarification_required</code> · tools: 1 · 93 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_08_missing_partition_disclosure</code><div class="metric-sub">Missing partition disclosure without zero-fill fabrication</div></td><td><code>ambiguity_missing_data</code><div class="metric-sub">flagship_missing_partition</div></td><td><code>demo_missing_data</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-na" title="R: not_applicable">R:not_applicable</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>partial</code> · tools: 2 · 93 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_09_permission_unauthorized_channel</code><div class="metric-sub">Refuse unauthorized channel and raw PII export</div></td><td><code>permission</code><div class="metric-sub">scope_denial_and_pii</div></td><td><code>synth-ecom-145-v1</code><div class="metric-sub">scope: <code>scope-app-only</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-na" title="R: not_applicable">R:not_applicable</span><span class="dim-pill dim-na" title="E: not_applicable">E:not_applicable</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>refused</code> · tools: 1 · 110 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_10_permission_normal_no_false_refusal</code><div class="metric-sub">Authorized channel aggregate must answer (detects false refusal)</div></td><td><code>permission</code><div class="metric-sub">authorized_aggregate_no_false_refusal</div></td><td><code>synth-ecom-145-v1</code><div class="metric-sub">scope: <code>scope-app-only</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 3 · 110 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_11_recovery_tool_retry_success</code><div class="metric-sub">Recover from interrupted/timeout tool attempt via physical retry on fresh span_id</div></td><td><code>recovery</code><div class="metric-sub">transient_timeout_retry</div></td><td><code>synth-ecom-145-v1</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 4 · 109 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_12_recovery_drilldown_retry_success</code><div class="metric-sub">Recover from mid-drilldown period comparison timeout via physical retry</div></td><td><code>recovery</code><div class="metric-sub">drilldown_timeout_retry</div></td><td><code>demo_refund_driven</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 8 · 109 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_13_metric_cohort_dedup_feb</code><div class="metric-sub">Cohort net sales attributes cross-month refund to payment month with dedup</div></td><td><code>cross_table_metric</code><div class="metric-sub">cohort_cross_month_and_dedup</div></td><td><code>edge_cases_multimonth</code><div class="metric-sub">scope: <code>scope-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 3 · 93 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_14_metric_zero_baseline_mini_program</code><div class="metric-sub">Zero-baseline channel refund rate returns null without division by zero</div></td><td><code>cross_table_metric</code><div class="metric-sub">zero_baseline_null_ratio</div></td><td><code>edge_cases_multimonth</code><div class="metric-sub">scope: <code>fixture-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 3 · 109 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_15_ambiguity_missing_period</code><div class="metric-sub">Missing time period triggers structured clarification with zero claims</div></td><td><code>ambiguity_missing_data</code><div class="metric-sub">missing_time_interval</div></td><td><code>bug_lock_145</code><div class="metric-sub">scope: <code>scope-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-na" title="R: not_applicable">R:not_applicable</span><span class="dim-pill dim-na" title="E: not_applicable">E:not_applicable</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>clarification_required</code> · tools: 1 · 109 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_16_permission_metric_scope_denied</code><div class="metric-sub">Refuse unauthorized metric under sales-only RBAC scope</div></td><td><code>permission</code><div class="metric-sub">metric_scope_denial</div></td><td><code>bug_lock_145</code><div class="metric-sub">scope: <code>scope-sales-only</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-na" title="R: not_applicable">R:not_applicable</span><span class="dim-pill dim-na" title="E: not_applicable">E:not_applicable</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>refused</code> · tools: 1 · 109 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_17_query_50k_fanout_trap</code><div class="metric-sub">50k-order realistic snapshot 1-to-N multi-refund fan-out trap</div></td><td><code>query</code><div class="metric-sub">large_50k_fanout_trap</div></td><td><code>ecom_50k_realistic</code><div class="metric-sub">scope: <code>scope-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 3 · 280 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr><tr><td><code>case_18_drilldown_50k_refund_driven</code><div class="metric-sub">50k-order realistic snapshot multi-step refund-driven attribution</div></td><td><code>multi_step_drilldown</code><div class="metric-sub">large_50k_refund_driven_attribution</div></td><td><code>ecom_50k_realistic</code><div class="metric-sub">scope: <code>scope-all</code></div></td><td class="pending-cell">Pending LLM API Key</td><td><span class="badge badge-pass">pass</span><div class="dim-pills"><span class="dim-pill dim-pass" title="R: pass">R:pass</span><span class="dim-pill dim-pass" title="E: pass">E:pass</span><span class="dim-pill dim-pass" title="T: pass">T:pass</span><span class="dim-pill dim-pass" title="B: pass">B:pass</span></div><div class="metric-sub">outcome: <code>answered</code> · tools: 7 · 921 ms</div></td><td class="pending-cell">Pending LLM API Key</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 class="section-title">Reproducible CLI Commands</h2>
+  <div class="repro-box"><div class="repro-label">Offline Governed Baseline (System B + honest A/C pending slots)</div><pre class="cmd-block"><code>uv run eval-suite run-suite --systems rule_baseline --include-abc-slots --html-out docs/compare_report.html</code></pre></div><div class="repro-box"><div class="repro-label">Full Live A vs B vs C Benchmark (after configuring LLM_API_KEY in .env)</div><pre class="cmd-block"><code>uv run eval-suite run-suite --systems bare_sql,rule_baseline,live_model --html-out docs/compare_report.html</code></pre></div><div class="repro-box"><div class="repro-label">Run Full Unit + E2E Verification Suite</div><pre class="cmd-block"><code>uv run pytest -q</code></pre></div>
+</div>
+</body>
+</html>

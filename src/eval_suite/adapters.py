@@ -60,6 +60,8 @@ def run_cli_adapter(
     timeout_seconds: int = 60,
     repetition: int = 1,
     cwd: str | Path | None = None,
+    execution_mode: str | None = None,
+    db_path: str | Path | None = None,
 ) -> LiveAdapterResult:
     """Invoke an external SUT CLI via subprocess, ingest its output bundle, and score as LIVE_RUN.
 
@@ -80,12 +82,16 @@ def run_cli_adapter(
         case_id,
         request_id=f"req_{invocation_id}",
         run_id=f"run_{invocation_id}",
+        execution_mode=execution_mode,
     )
     req_path = req_dir / f"{invocation_id}.request.json"
     req_path.write_text(json.dumps(sanitized_req, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
+    db_str = str(db_path) if db_path is not None else ""
     cmd = [
-        part.replace("{request}", str(req_path)).replace("{out}", str(out_dir))
+        part.replace("{request}", str(req_path))
+        .replace("{out}", str(out_dir))
+        .replace("{db}", db_str)
         for part in command_template
     ]
     proc = subprocess.run(
