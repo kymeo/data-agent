@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "data-agent"
+version = "0.1.0"
+description = "Data Agent (数据中台Agent) M1 - deterministic read-only analytics engine with governed metrics and Contract v1.0 bundle export"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "jsonschema>=4.22.0,<5.0.0",
+    "pydantic>=2.7.0,<3.0.0",
+    "tzdata>=2024.1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27.0,<1.0.0",
+    "pytest>=8.3.0,<9.0.0",
+]
+
+[project.scripts]
+data-agent = "data_agent.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/data_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

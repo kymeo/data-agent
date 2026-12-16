@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-contract:v1.0:manifest",
+  "title": "Agent Contract v1.0 Bundle Manifest",
+  "description": "Atomically last-written bundle seal committing to file SHA-256 digests, event counts, contiguous seq bounds, single terminal event, evidence content digests, and retention TTL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "digest_algorithm",
+    "canonicalization",
+    "producer_id",
+    "producer_version",
+    "run_id",
+    "trace_id",
+    "session_id",
+    "parent_run_id",
+    "parent_relation",
+    "request_id",
+    "execution_mode",
+    "snapshot_ref",
+    "snapshot_sha256",
+    "execution_status",
+    "answer_outcome",
+    "telemetry_status",
+    "event_count",
+    "first_seq",
+    "last_seq",
+    "terminal_event_id",
+    "terminal_event_type",
+    "evidence_count",
+    "evidence_digests",
+    "published_at",
+    "retention_ttl_days",
+    "files"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "digest_algorithm": { "const": "sha256" },
+    "canonicalization": { "const": "jcs-utf8-v1" },
+    "producer_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "producer_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "run_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "trace_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "not": { "const": "00000000000000000000000000000000" }
+    },
+    "session_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+    "parent_run_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+    "parent_relation": {
+      "type": ["string", "null"],
+      "enum": ["clarification_continuation", "rerun", "recovery_fork", null]
+    },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "execution_mode": { "type": "string", "enum": ["live_model", "scripted_fixture", "rule_baseline"] },
+    "snapshot_ref": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "snapshot_sha256": { "$ref": "#/$defs/sha256_hex" },
+    "execution_status": { "type": "string", "enum": ["completed", "failed", "cancelled", "timeout"] },
+    "answer_outcome": {
+      "type": ["string", "null"],
+      "enum": ["answered", "clarification_required", "partial", "refused", null]
+    },
+    "telemetry_status": { "type": "string", "enum": ["complete", "partial", "corrupted"] },
+    "event_count": { "type": "integer", "minimum": 2 },
+    "first_seq": { "const": 1 },
+    "last_seq": { "type": "integer", "minimum": 2 },
+    "terminal_event_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "terminal_event_type": { "const": "run.finished" },
+    "evidence_count": { "type": "integer", "minimum": 0 },
+    "evidence_digests": {
+      "type": "object",
+      "description": "Map of evidence_id -> sha256(jcs-utf8-v1(evidence.values)) for every committed evidence record in this Run.",
+      "additionalProperties": { "$ref": "#/$defs/sha256_hex" }
+    },
+    "published_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "retention_ttl_days": { "type": "integer", "minimum": 1, "maximum": 3650 },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["events.jsonl", "result.json"],
+      "properties": {
+        "events.jsonl": { "$ref": "#/$defs/file_digest" },
+        "result.json": { "$ref": "#/$defs/file_digest" },
+        "request.json": { "$ref": "#/$defs/file_digest" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "parent_run_id": { "type": "string" } } },
+      "then": {
+        "properties": {
+          "parent_relation": { "enum": ["clarification_continuation", "rerun", "recovery_fork"] }
+        }
+      },
+      "else": {
+        "properties": { "parent_relation": { "type": "null" } }
+      }
+    },
+    {
+      "if": { "properties": { "execution_status": { "const": "completed" } } },
+      "then": {
+        "properties": {
+          "answer_outcome": {
+            "enum": ["answered", "clarification_required", "partial", "refused"]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "answer_outcome": { "enum": ["partial", null] }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "file_digest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "size_bytes"],
+      "properties": {
+        "sha256": { "$ref": "#/$defs/sha256_hex" },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

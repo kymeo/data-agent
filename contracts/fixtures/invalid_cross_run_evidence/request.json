@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "request_id": "req-neg-cross-run-001",
+  "run_id": "run-neg-cross-run-001",
+  "session_id": "sess-neg-002",
+  "parent_run_id": null,
+  "parent_relation": null,
+  "question": "2026年5月按支付月归属的净销售额是多少？",
+  "snapshot_ref": "synth-ecom-145-v1",
+  "as_of": "2026-06-01T00:00:00Z",
+  "business_date": "2026-05-31",
+  "timezone": "Asia/Shanghai",
+  "scope_ref": "fixture-all",
+  "policy_ref": "policy-v1",
+  "execution_mode": "scripted_fixture",
+  "budget": {
+    "max_tool_attempts": 8,
+    "max_model_attempts": 9,
+    "query_timeout_ms": 2000,
+    "run_timeout_ms": 45000,
+    "max_rows": 200,
+    "max_cost_cents": 0
+  },
+  "resume": false
+}

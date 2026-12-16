@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "producer_id": "data-agent.local",
+  "run_id": "run-clarify-001",
+  "trace_id": "11111111111111111111111111111104",
+  "session_id": "sess-clarify-001",
+  "parent_run_id": null,
+  "parent_relation": null,
+  "request_id": "req-clarify-001",
+  "execution_mode": "scripted_fixture",
+  "snapshot_ref": "synth-ecom-145-v1",
+  "snapshot_sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "as_of": "2026-06-01T00:00:00Z",
+  "execution_status": "completed",
+  "answer_outcome": "clarification_required",
+  "reason_code": "AMBIGUOUS_METRIC_DEFINITION",
+  "summary": "需要确认净销售额统计口径后才能继续分析。",
+  "claims": [],
+  "limitations": [],
+  "clarification": {
+    "question": "请确认需要按支付月归属（cohort_net_sales@1）还是按发生月现金流（payment_refund_cashflow@1）统计净销售额？",
+    "ambiguity_reason": "AMBIGUOUS_METRIC_DEFINITION",
+    "options": [
+      "cohort_net_sales@1 (按支付月归属)",
+      "payment_refund_cashflow@1 (按支付与退款发生月)"
+    ]
+  },
+  "error": null,
+  "budget_usage": {
+    "physical_tool_attempts": 0,
+    "logical_tool_calls": 0,
+    "executed_tool_attempts": 0,
+    "physical_model_attempts": 1,
+    "elapsed_ms": 10
+  },
+  "usage": null
+}

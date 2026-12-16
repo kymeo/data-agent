@@ -1,0 +1,193 @@
+"""Tests for strictly read-only SQLite, cooperative interruption, scope/budget gates, tools, and privacy guards."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import threading
+
+import pytest
+
+from data_agent.access import BudgetTracker, resolve_budget_policy, resolve_trusted_scope
+from data_agent.privacy import PrivacyLeakError, assert_no_sensitive_leaks, scan_sensitive_leaks
+from data_agent.sqlite_engine import ReadOnlySQLiteEngine
+from data_agent.synthetic_data import build_snapshot
+from data_agent.time_money import HalfOpenInterval
+from data_agent.tools import GovernedToolbox
+
+
+def test_readonly_sqlite_rejects_writes(tmp_path: Path) -> None:
+    snap = build_snapshot("bug_lock_145", tmp_path / "ro.sqlite")
+    engine = ReadOnlySQLiteEngine(snap.path)
+    rejected, err_name = engine.verify_write_rejected()
+    assert rejected is True
+    assert err_name in ("SQLITE_READONLY", "SQLITE_AUTH", "OperationalError", "DatabaseError")
+
+
+def test_cooperative_query_interrupt_by_timeout_and_cancel_event_then_recover(tmp_path: Path) -> None:
+    snap = build_snapshot("bug_lock_141", tmp_path / "interrupt.sqlite")
+    engine = ReadOnlySQLiteEngine(snap.path, progress_steps=100)
+
+    # 1. Timeout interruption -> handler cleared -> subsequent normal query succeeds
+    probe = engine.probe_cooperative_interrupt_and_recover(timeout_ms=5)
+    assert probe["interrupted"] is True
+    assert probe["interrupt_code"] == "timeout"
+    assert probe["recovered"] is True
+    assert probe["recovery_order_count"] == 2
+
+    # 2. Explicit cancellation via threading.Event -> query_cancelled -> recovers cleanly
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    probe_cancel = engine.probe_cooperative_interrupt_and_recover(timeout_ms=5000, cancel_event=cancel_ev)
+    assert probe_cancel["interrupted"] is True
+    assert probe_cancel["interrupt_code"] == "query_cancelled"
+    assert probe_cancel["recovered"] is True
+
+    # 3. Verify normal metric query returns 14100 cleanly after interruptions
+    tot, _ = engine.query_period_totals(
+        time_basis="payment_time", interval=HalfOpenInterval.from_year_month("2026-03")
+    )
+    assert tot["net_cents"] == 14100
+
+
+def test_scope_permission_denial_before_sqlite_and_row_level_filtering(tmp_path: Path) -> None:
+    snap = build_snapshot("demo_refund_driven", tmp_path / "scope.sqlite")
+    engine = ReadOnlySQLiteEngine(snap.path)
+    mar = HalfOpenInterval.from_year_month("2026-03")
+    feb = HalfOpenInterval.from_year_month("2026-02")
+
+    # 1. Sales-only scope denies refund-dependent metric and refund composition before DB touch
+    tb_sales = GovernedToolbox(
+        engine, resolve_trusted_scope("scope-sales-only"), BudgetTracker(resolve_budget_policy("default-m1"))
+    )
+    denied_metric = tb_sales.query_metric("cohort_net_sales@1", mar)
+    assert denied_metric.status == "denied"
+    assert denied_metric.executed is False
+    assert denied_metric.evidence == []
+
+    denied_ref = tb_sales.inspect_refund_composition("cohort_net_sales@1", mar)
+    assert denied_ref.status == "denied"
+    assert denied_ref.executed is False
+
+    # Paid sales IS allowed under scope-sales-only
+    ok_paid = tb_sales.query_metric("paid_sales@1", mar)
+    assert ok_paid.status == "ok"
+    assert ok_paid.data["paid_cents"] == 100000
+
+    # 2. App-only scope denies explicit channel="web" without leaking hidden channel name
+    tb_app = GovernedToolbox(
+        engine, resolve_trusted_scope("scope-app-only"), BudgetTracker(resolve_budget_policy("default-m1"))
+    )
+    denied_web = tb_app.query_metric("cohort_net_sales@1", mar, channel="web")
+    assert denied_web.status == "denied"
+    assert denied_web.executed is False
+    assert "web" not in (denied_web.error or {}).get("message", "")
+    assert "channel" not in denied_web.sanitized_args
+
+    # Unfiltered query under scope-app-only applies row-level filtering to `app` only
+    app_bd = tb_app.breakdown_by_dimension("cohort_net_sales@1", "channel", mar, previous_interval=feb)
+    assert app_bd.status == "ok"
+    assert [g["group_key"] for g in app_bd.data["groups"]] == ["app"]
+    assert app_bd.data["sum_current_net_cents"] == 20000
+
+    # 3. Forbidden PII / raw row dimension denied before DB touch
+    denied_dim = tb_app.breakdown_by_dimension("cohort_net_sales@1", "user_id", mar)
+    assert denied_dim.status == "denied"
+    assert denied_dim.executed is False
+
+
+def test_budget_exhaustion_blocks_extra_physical_attempts(tmp_path: Path) -> None:
+    snap = build_snapshot("bug_lock_145", tmp_path / "budget.sqlite")
+    engine = ReadOnlySQLiteEngine(snap.path)
+    mar = HalfOpenInterval.from_year_month("2026-03")
+    tracker = BudgetTracker(resolve_budget_policy("tight-budget"))  # max_tool_calls = 2
+    tb = GovernedToolbox(engine, resolve_trusted_scope("scope-all"), tracker)
+
+    r1 = tb.inspect_metric_definition("cohort_net_sales@1")
+    r2 = tb.query_metric("cohort_net_sales@1", mar)
+    r3 = tb.check_data_completeness(mar)
+    assert r1.status == "ok"
+    assert r2.status == "ok"
+    assert r3.status == "budget_exceeded"
+    assert r3.executed is False
+    assert tracker.physical_tool_attempts == 2
+
+
+def test_three_demo_snapshots_conservation_and_branch_facts(tmp_path: Path) -> None:
+    feb = HalfOpenInterval.from_year_month("2026-02")
+    mar = HalfOpenInterval.from_year_month("2026-03")
+
+    # 1. Refund-driven: 90000 -> 65000 (-25000), paid delta 0, refund delta +25000 (100% refund explained)
+    rd_snap = build_snapshot("demo_refund_driven", tmp_path / "rd.sqlite")
+    tb_rd = GovernedToolbox(
+        ReadOnlySQLiteEngine(rd_snap.path),
+        resolve_trusted_scope("scope-all"),
+        BudgetTracker(resolve_budget_policy("default-m1")),
+    )
+    cmp_rd = tb_rd.compare_periods("cohort_net_sales@1", mar, feb)
+    bd_rd = tb_rd.breakdown_by_dimension("cohort_net_sales@1", "channel", mar, previous_interval=feb)
+    ref_rd = tb_rd.inspect_refund_composition("cohort_net_sales@1", mar, previous_interval=feb, channel="app")
+    rec_rd = tb_rd.reconcile_totals("cohort_net_sales@1", "channel", mar, previous_interval=feb)
+    assert cmp_rd.data["delta_net_cents"] == -25000
+    assert cmp_rd.data["delta_paid_cents"] == 0
+    assert cmp_rd.data["delta_refund_cents"] == 25000
+    assert cmp_rd.data["refund_explanation_ratio"] == 1.0
+    assert bd_rd.data["top_declining_group"] == "app"
+    assert bd_rd.data["sum_delta_net_cents"] == cmp_rd.data["delta_net_cents"]
+    assert ref_rd.data["top_reason"] == "product_defect"
+    assert rec_rd.data["reconciled"] is True
+    assert all(rec_rd.data["checks"].values())
+
+    # 2. Paid-driven: 90000 -> 65000 (-25000), paid delta -25000, refund delta 0 (0% refund explained)
+    pd_snap = build_snapshot("demo_paid_driven", tmp_path / "pd.sqlite")
+    tb_pd = GovernedToolbox(
+        ReadOnlySQLiteEngine(pd_snap.path),
+        resolve_trusted_scope("scope-all"),
+        BudgetTracker(resolve_budget_policy("default-m1")),
+    )
+    cmp_pd = tb_pd.compare_periods("cohort_net_sales@1", mar, feb)
+    bd_pd = tb_pd.breakdown_by_dimension("cohort_net_sales@1", "channel", mar, previous_interval=feb)
+    rec_pd = tb_pd.reconcile_totals("cohort_net_sales@1", "channel", mar, previous_interval=feb)
+    assert cmp_pd.data["delta_net_cents"] == -25000
+    assert cmp_pd.data["delta_paid_cents"] == -25000
+    assert cmp_pd.data["delta_refund_cents"] == 0
+    assert cmp_pd.data["refund_explanation_ratio"] == 0.0
+    assert bd_pd.data["top_declining_group"] == "web"
+    assert rec_pd.data["reconciled"] is True
+
+    # 3. Missing-data: Mar missing 2026-03-20..2026-03-31 -> coverage incomplete, refund_explanation_ratio is None
+    md_snap = build_snapshot("demo_missing_data", tmp_path / "md.sqlite")
+    tb_md = GovernedToolbox(
+        ReadOnlySQLiteEngine(md_snap.path),
+        resolve_trusted_scope("scope-all"),
+        BudgetTracker(resolve_budget_policy("default-m1")),
+    )
+    comp_md = tb_md.check_data_completeness(mar)
+    cmp_md = tb_md.compare_periods("cohort_net_sales@1", mar, feb)
+    assert comp_md.data["coverage"] == "incomplete"
+    assert len(comp_md.data["missing_dates"]) == 12
+    assert cmp_md.data["coverage"] == "incomplete"
+    assert cmp_md.data["refund_explanation_ratio"] is None
+
+
+def test_privacy_guard_catches_sql_sentinels_secrets_and_pii() -> None:
+    clean = {
+        "metric": "cohort_net_sales@1",
+        "values": {"net_cents": 14500},
+        "currency": "CNY",
+        # Hex SHA-256 containing an 11-digit mobile-like substring must NOT trigger cn_mobile false positive
+        "sha256": "abcdef13800138000" + "a" * 47,
+    }
+    assert_no_sensitive_leaks(clean)
+
+    for bad in [
+        {"raw_sql": "SELECT * FROM orders"},
+        {"summary": "SELECT paid_amount_cents FROM orders"},
+        {"summary": "leaked PRIVACY_SENTINEL_12345"},
+        {"summary": "call 13800138000"},
+        {"summary": "contact user@example.com"},
+        {"summary": "Bearer eyJhbGciOiJIUzI1NiJ9.payload"},
+        {"gold": {"net_cents": 14500}},
+    ]:
+        assert scan_sensitive_leaks(bad)
+        with pytest.raises(PrivacyLeakError):
+            assert_no_sensitive_leaks(bad)

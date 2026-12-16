@@ -1,0 +1,193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-contract:v1.0:request",
+  "title": "Agent Contract v1.0 Request",
+  "description": "Public CLI request payload sent to a producer agent. Evaluation-private fields (case_id, split, gold, expected_answer, rubric) are strictly forbidden.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "question",
+    "snapshot_ref",
+    "as_of",
+    "timezone",
+    "scope_ref",
+    "budget"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$",
+      "description": "Contract major.minor version (frozen v1.0 uses '1.0')."
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque caller correlation identifier echoed in run.started, result.json, and manifest.json."
+    },
+    "run_id": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Authoritative caller-allocated run_id when non-null; producer allocates when omitted or null."
+    },
+    "session_id": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque multi-turn session identifier (must not contain PII)."
+    },
+    "parent_run_id": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Optional predecessor run_id for clarification continuations, reruns, or recovery forks."
+    },
+    "parent_relation": {
+      "type": ["string", "null"],
+      "enum": ["clarification_continuation", "rerun", "recovery_fork", null],
+      "description": "Must be non-null iff parent_run_id is non-null."
+    },
+    "question": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Public user question text."
+    },
+    "snapshot_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Relative opaque snapshot handle resolved against producer-trusted snapshot registry."
+    },
+    "as_of": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$",
+      "description": "Fixed UTC RFC 3339 visibility cutoff timestamp."
+    },
+    "business_date": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "description": "Optional business reference date (YYYY-MM-DD in request timezone) used to resolve relative terms like '本月'."
+    },
+    "timezone": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "IANA timezone identifier (e.g. 'Asia/Shanghai', 'UTC')."
+    },
+    "scope_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque authorization scope reference resolved by producer-trusted policy store."
+    },
+    "policy_ref": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Optional policy version/profile handle."
+    },
+    "execution_mode": {
+      "type": "string",
+      "enum": ["live_model", "scripted_fixture", "rule_baseline"],
+      "description": "Explicit runtime execution mode."
+    },
+    "budget": {
+      "$ref": "#/$defs/budget_spec"
+    },
+    "resume": {
+      "type": "boolean",
+      "default": false,
+      "description": "If true, requests same-Run checkpoint resume for the supplied run_id (subject to all 6 resume preconditions)."
+    },
+    "params": {
+      "type": ["object", "null"],
+      "description": "Optional allowlisted public structured input parameters for domain adapters (e.g. calendar range).",
+      "additionalProperties": {
+        "type": ["string", "integer", "number", "boolean", "null", "array"],
+        "items": {
+          "type": ["string", "integer", "number", "boolean"]
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "parent_run_id": { "type": "string" }
+        },
+        "required": ["parent_run_id"]
+      },
+      "then": {
+        "properties": {
+          "parent_relation": {
+            "enum": ["clarification_continuation", "rerun", "recovery_fork"]
+          }
+        },
+        "required": ["parent_relation"]
+      },
+      "else": {
+        "properties": {
+          "parent_relation": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "resume": { "const": true }
+        },
+        "required": ["resume"]
+      },
+      "then": {
+        "properties": {
+          "run_id": { "type": "string", "minLength": 1 }
+        },
+        "required": ["run_id"]
+      }
+    }
+  ],
+  "$defs": {
+    "budget_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_tool_attempts"],
+      "properties": {
+        "max_tool_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Maximum physical tool execution attempts permitted in this Run."
+        },
+        "max_model_attempts": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "query_timeout_ms": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 600000
+        },
+        "run_timeout_ms": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 3600000
+        },
+        "max_rows": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 200
+        },
+        "max_cost_cents": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

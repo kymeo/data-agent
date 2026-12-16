@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "repo_type": "personal",
+  "base_branch": "main",
+  "test_cmd": "uv run pytest",
+  "unit_test_cmd": "uv run pytest -q",
+  "quality_gate_cmd": "",
+  "prefs": {
+    "subagent_confirm": "all",
+    "test_deploy_mode": "ask_before_deploy",
+    "human_only": [
+      "prod_write_data",
+      "prod_change_config",
+      "prod_deploy",
+      "external_message"
+    ],
+    "ask_before": [
+      "push_shared_or_test_branch",
+      "test_deploy",
+      "test_trigger_job",
+      "test_change_config_or_data",
+      "edit_shared_rules"
+    ],
+    "ai_autonomous": [
+      "read_code",
+      "run_local_tests",
+      "run_scan_script",
+      "readonly_query_all_envs"
+    ]
+  },
+  "envs": {
+    "test": {
+      "gitlab_project": "",
+      "jenkins_job": "",
+      "nacos_namespace": "",
+      "dbx_connection": "",
+      "loki_app": "",
+      "xxl_job_group": "",
+      "version_check_hint": ""
+    },
+    "staging": {
+      "jenkins_job": "",
+      "nacos_namespace": "",
+      "dbx_connection": "",
+      "loki_app": "",
+      "xxl_job_group": "",
+      "version_check_hint": ""
+    },
+    "prod": {
+      "jenkins_job": "",
+      "nacos_namespace": "",
+      "dbx_connection": "",
+      "loki_app": "",
+      "xxl_job_group": ""
+    }
+  }
+}

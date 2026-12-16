@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "canonicalization": "jcs-utf8-v1",
+  "digest_algorithm": "sha256",
+  "vectors": [
+    {
+      "name": "calendar_empty_busy",
+      "input": {
+        "busy": []
+      },
+      "canonical_json": "{\"busy\":[]}",
+      "sha256": "3acb24d3292badd1304c686bb0e744ad07ed6aee23fb8d9d63c283321e89784b"
+    },
+    {
+      "name": "net_sales_145_cny",
+      "input": {
+        "refund_cents": 1500,
+        "net_cents": 14500,
+        "paid_cents": 16000
+      },
+      "canonical_json": "{\"net_cents\":14500,\"paid_cents\":16000,\"refund_cents\":1500}",
+      "sha256": "41e095d29e464f148d42d3ca50e531b521eca594cc1969b69577b1a92a24b992"
+    },
+    {
+      "name": "unicode_cjk_unescaped",
+      "input": {
+        "net_cents": 8500,
+        "channel": "直营"
+      },
+      "canonical_json": "{\"channel\":\"直营\",\"net_cents\":8500}",
+      "sha256": "6aea30d75db1201c96b721c52d4c1f966df6c32ec5b54d0a8029db36842f7fb0"
+    },
+    {
+      "name": "nested_groups_order_preserved",
+      "input": {
+        "net_cents": 14500,
+        "groups": [
+          {
+            "net_cents": 8500,
+            "channel": "direct"
+          },
+          {
+            "net_cents": 6000,
+            "channel": "organic"
+          }
+        ]
+      },
+      "canonical_json": "{\"groups\":[{\"channel\":\"direct\",\"net_cents\":8500},{\"channel\":\"organic\",\"net_cents\":6000}],\"net_cents\":14500}",
+      "sha256": "ca53108175078030dac6adae449a9bdadbbaff87174977f8ee9586c7a28fd781"
+    },
+    {
+      "name": "negative_zero_and_int_float",
+      "input": {
+        "net_cents": 14500.0,
+        "delta_cents": -0.0
+      },
+      "canonical_json": "{\"delta_cents\":0,\"net_cents\":14500}",
+      "sha256": "61aa885a3f730e96f5c5e98cb79662b977cac0964cb017b8bd3ac92db46e3292"
+    }
+  ]
+}

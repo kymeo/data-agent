@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "producer_id": "data-agent.local",
+  "run_id": "run-neg-cross-run-001",
+  "trace_id": "22222222222222222222222222222202",
+  "session_id": "sess-neg-002",
+  "parent_run_id": null,
+  "parent_relation": null,
+  "request_id": "req-neg-cross-run-001",
+  "execution_mode": "scripted_fixture",
+  "snapshot_ref": "synth-ecom-145-v1",
+  "snapshot_sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "as_of": "2026-06-01T00:00:00Z",
+  "execution_status": "completed",
+  "answer_outcome": "answered",
+  "reason_code": "OK",
+  "summary": "2026年5月按支付月归属（cohort_net_sales@1）净销售额为 145.00 元（14500 分，CNY）。",
+  "claims": [
+    {
+      "claim_id": "c01",
+      "kind": "observed",
+      "metric": "cohort_net_sales",
+      "dimension_key": null,
+      "evidence_id": "ev_from_run_145_direct_001",
+      "value_key": "net_cents",
+      "value": 14500,
+      "unit": "cents",
+      "currency": "CNY",
+      "from": "2026-05-01",
+      "to": "2026-06-01",
+      "timezone": "Asia/Shanghai"
+    }
+  ],
+  "limitations": [],
+  "clarification": null,
+  "error": null,
+  "budget_usage": {
+    "physical_tool_attempts": 1,
+    "logical_tool_calls": 1,
+    "executed_tool_attempts": 1,
+    "physical_model_attempts": 2,
+    "elapsed_ms": 30
+  },
+  "usage": null
+}

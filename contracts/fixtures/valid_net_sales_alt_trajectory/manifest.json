@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "digest_algorithm": "sha256",
+  "canonicalization": "jcs-utf8-v1",
+  "producer_id": "data-agent.local",
+  "producer_version": "0.1.0-m1",
+  "run_id": "run-145-alt-001",
+  "trace_id": "11111111111111111111111111111102",
+  "session_id": "sess-145-002",
+  "parent_run_id": null,
+  "parent_relation": null,
+  "request_id": "req-145-alt-001",
+  "execution_mode": "scripted_fixture",
+  "snapshot_ref": "synth-ecom-145-v1",
+  "snapshot_sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "execution_status": "completed",
+  "answer_outcome": "answered",
+  "telemetry_status": "complete",
+  "event_count": 16,
+  "first_seq": 1,
+  "last_seq": 16,
+  "terminal_event_id": "run-145-alt-001-e16",
+  "terminal_event_type": "run.finished",
+  "evidence_count": 3,
+  "evidence_digests": {
+    "ev01": "d2a611ca1fb643904846c7c00958070721aa65bc0e706af77664b52783af2fb2",
+    "ev02": "6e0f37bcde83b7f26fbca236e4ee259636bfa1b6e8e87a6b238ba899d7ec2115",
+    "ev03": "3d5fd116baa594ab864cf54bf332c97a3af3cd29102f8296b3a968d9587df90a"
+  },
+  "published_at": "2026-12-16T08:01:00.070Z",
+  "retention_ttl_days": 90,
+  "files": {
+    "events.jsonl": {
+      "sha256": "3bcd7db8324e0c9b1bf4b858f353028343660956b7a5ceb44aa941df2fa3ba3c",
+      "size_bytes": 12613
+    },
+    "result.json": {
+      "sha256": "3bafe05cc1a87910bf8403b08fe8b774f6ee775b27f814df45eea86fdd19beee",
+      "size_bytes": 1301
+    },
+    "request.json": {
+      "sha256": "1b833bc6b4545614e6a83930c16258329ff6fbc719b2d8e964723d35803b51d7",
+      "size_bytes": 690
+    }
+  }
+}

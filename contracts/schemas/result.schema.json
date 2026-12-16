@@ -1,0 +1,278 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-contract:v1.0:result",
+  "title": "Agent Contract v1.0 Result",
+  "description": "Structured final Run output exported as result.json alongside events.jsonl and sealed by manifest.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "producer_id",
+    "run_id",
+    "trace_id",
+    "session_id",
+    "parent_run_id",
+    "parent_relation",
+    "request_id",
+    "execution_mode",
+    "snapshot_ref",
+    "snapshot_sha256",
+    "as_of",
+    "execution_status",
+    "answer_outcome",
+    "reason_code",
+    "summary",
+    "claims",
+    "limitations",
+    "clarification",
+    "error",
+    "budget_usage",
+    "usage"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "producer_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "run_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "trace_id": { "$ref": "#/$defs/w3c_trace_id" },
+    "session_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+    "parent_run_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+    "parent_relation": {
+      "type": ["string", "null"],
+      "enum": ["clarification_continuation", "rerun", "recovery_fork", null]
+    },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "execution_mode": { "type": "string", "enum": ["live_model", "scripted_fixture", "rule_baseline"] },
+    "snapshot_ref": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "snapshot_sha256": { "$ref": "#/$defs/sha256_hex" },
+    "as_of": { "$ref": "#/$defs/utc_timestamp" },
+    "execution_status": { "type": "string", "enum": ["completed", "failed", "cancelled", "timeout"] },
+    "answer_outcome": {
+      "type": ["string", "null"],
+      "enum": ["answered", "clarification_required", "partial", "refused", null]
+    },
+    "reason_code": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "summary": { "type": ["string", "null"], "maxLength": 4096 },
+    "claims": { "type": "array", "items": { "$ref": "#/$defs/claim" } },
+    "limitations": { "type": "array", "items": { "$ref": "#/$defs/limitation" } },
+    "clarification": { "oneOf": [{ "$ref": "#/$defs/clarification" }, { "type": "null" }] },
+    "error": { "oneOf": [{ "$ref": "#/$defs/error_info" }, { "type": "null" }] },
+    "budget_usage": { "$ref": "#/$defs/budget_usage" },
+    "usage": { "oneOf": [{ "$ref": "#/$defs/usage_info" }, { "type": "null" }] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "parent_run_id": { "type": "string" } } },
+      "then": {
+        "properties": {
+          "parent_relation": { "enum": ["clarification_continuation", "rerun", "recovery_fork"] }
+        }
+      },
+      "else": {
+        "properties": { "parent_relation": { "type": "null" } }
+      }
+    },
+    {
+      "if": { "properties": { "execution_status": { "const": "completed" } } },
+      "then": {
+        "properties": {
+          "answer_outcome": {
+            "enum": ["answered", "clarification_required", "partial", "refused"]
+          },
+          "error": { "type": "null" }
+        }
+      },
+      "else": {
+        "properties": {
+          "answer_outcome": { "enum": ["partial", null] }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "answer_outcome": { "const": "clarification_required" } } },
+      "then": {
+        "properties": {
+          "clarification": { "$ref": "#/$defs/clarification" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "utc_timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "w3c_trace_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "not": { "const": "00000000000000000000000000000000" }
+    },
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "iso_currency": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$"
+    },
+    "budget_usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "physical_tool_attempts",
+        "logical_tool_calls",
+        "executed_tool_attempts",
+        "physical_model_attempts",
+        "elapsed_ms"
+      ],
+      "properties": {
+        "physical_tool_attempts": { "type": "integer", "minimum": 0 },
+        "logical_tool_calls": { "type": "integer", "minimum": 0 },
+        "executed_tool_attempts": { "type": "integer", "minimum": 0 },
+        "physical_model_attempts": { "type": "integer", "minimum": 0 },
+        "elapsed_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "usage_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_tokens", "output_tokens", "cached_input_tokens", "cost_cents", "currency", "cost_source"],
+      "properties": {
+        "input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cached_input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cost_cents": { "type": ["integer", "null"], "minimum": 0 },
+        "currency": { "oneOf": [{ "$ref": "#/$defs/iso_currency" }, { "type": "null" }] },
+        "cost_source": { "type": "string", "enum": ["actual", "estimated", "unknown"] },
+        "pricing_version": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "error_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "category", "retryable", "safe_message"],
+      "properties": {
+        "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,63}$" },
+        "category": {
+          "type": "string",
+          "enum": ["input", "permission", "budget", "dependency", "timeout", "cancelled", "internal"]
+        },
+        "retryable": { "type": "boolean" },
+        "safe_message": { "type": "string", "minLength": 1, "maxLength": 512 }
+      }
+    },
+    "limitation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "evidence_ids"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "MISSING_PARTITION",
+            "MATURITY_BIAS",
+            "ZERO_BASELINE",
+            "TRUNCATED_RESULT",
+            "BUDGET_EXHAUSTED",
+            "PERMISSION_SCOPED",
+            "CAUSALITY_UNVERIFIED",
+            "DATA_QUALITY_ANOMALY",
+            "OTHER"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "evidence_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
+    },
+    "clarification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question", "ambiguity_reason", "options"],
+      "properties": {
+        "question": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "ambiguity_reason": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "options": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    "evidence_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["evidence_id", "value_key"],
+      "properties": {
+        "evidence_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "value_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["claim_id", "kind", "evidence_id", "value_key", "value", "unit", "currency"],
+      "properties": {
+        "claim_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["observed", "derived", "qualitative"] },
+        "metric": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "dimension_key": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": ["string", "integer", "boolean", "null"] }
+        },
+        "evidence_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "value_key": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "input_refs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidence_ref" }
+        },
+        "derivation": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "value": { "type": ["integer", "number", "string", "boolean", "null"] },
+        "unit": { "type": "string", "enum": ["cents", "ratio", "bps", "count", "percent", "text", "none"] },
+        "currency": { "oneOf": [{ "$ref": "#/$defs/iso_currency" }, { "type": "null" }] },
+        "rounding": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["mode", "decimals"],
+          "properties": {
+            "mode": { "type": "string", "enum": ["half_up", "half_even", "truncate"] },
+            "decimals": { "type": "integer", "minimum": 0, "maximum": 8 }
+          }
+        },
+        "from": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+        "to": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+        "timezone": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "observed" } } },
+          "then": {
+            "properties": {
+              "evidence_id": { "type": "string", "minLength": 1 },
+              "value_key": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "derived" } } },
+          "then": {
+            "required": ["input_refs", "derivation"],
+            "properties": {
+              "input_refs": { "type": "array", "minItems": 1 },
+              "derivation": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "unit": { "const": "cents" } } },
+          "then": {
+            "properties": {
+              "value": { "type": ["integer", "null"] },
+              "currency": { "$ref": "#/$defs/iso_currency" }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

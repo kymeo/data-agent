@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "digest_algorithm": "sha256",
+  "canonicalization": "jcs-utf8-v1",
+  "producer_id": "data-agent.local",
+  "producer_version": "0.1.0-m1",
+  "run_id": "run-neg-broken-seq-001",
+  "trace_id": "22222222222222222222222222222204",
+  "session_id": "sess-neg-004",
+  "parent_run_id": null,
+  "parent_relation": null,
+  "request_id": "req-neg-broken-seq-001",
+  "execution_mode": "scripted_fixture",
+  "snapshot_ref": "synth-ecom-145-v1",
+  "snapshot_sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "execution_status": "completed",
+  "answer_outcome": "answered",
+  "telemetry_status": "partial",
+  "event_count": 7,
+  "first_seq": 1,
+  "last_seq": 8,
+  "terminal_event_id": "run-neg-broken-seq-001-e08",
+  "terminal_event_type": "run.finished",
+  "evidence_count": 1,
+  "evidence_digests": {
+    "ev01": "f8022a4f6eb2fcb798fb1a5fb48f4cb349b14e58e644490e238e9c35feb39270"
+  },
+  "published_at": "2026-12-16T08:13:00.030Z",
+  "retention_ttl_days": 90,
+  "files": {
+    "events.jsonl": {
+      "sha256": "8ef8782f0698c7188e935cc1ce4dc3b82d3548c4ae95fbc742790c312d4d3d33",
+      "size_bytes": 5772
+    },
+    "result.json": {
+      "sha256": "fab207a53de03d511e30a84e45a141364aed219f308a1367be26c2703f6454ba",
+      "size_bytes": 1315
+    },
+    "request.json": {
+      "sha256": "3cf432c60ee00e859cca94789e9132fff98fcdc31de0e43cf708e6c053013198",
+      "size_bytes": 704
+    }
+  }
+}
