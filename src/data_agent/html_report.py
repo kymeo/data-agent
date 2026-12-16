@@ -6,6 +6,22 @@ from html import escape
 import json
 from typing import Any
 
+from data_agent.time_money import ISO_CURRENCY_RE, Money
+
+
+def _format_claim_value(claim: dict[str, Any]) -> str:
+    """Format cent-denominated claims as exact yuan strings; serialize non-money claims cleanly."""
+    value = claim.get("value")
+    unit = claim.get("unit")
+    currency = claim.get("currency")
+    is_exact_int = isinstance(value, int) and not isinstance(value, bool)
+    is_iso_currency = isinstance(currency, str) and bool(ISO_CURRENCY_RE.fullmatch(currency))
+
+    if is_exact_int and (unit == "cents" or is_iso_currency):
+        resolved_currency = currency if is_iso_currency else "CNY"
+        return Money(amount_cents=value, currency=resolved_currency).format_yuan()
+    return json.dumps(value, ensure_ascii=False)
+
 
 def render_html_report(
     *,
@@ -36,7 +52,7 @@ def render_html_report(
     for claim in result.get("claims") or []:
         ev_id = str(claim.get("evidence_id") or "")
         ev_link = f'<a href="#ev-{escape(ev_id)}">{escape(ev_id)}</a>' if ev_id else "-"
-        val = escape(json.dumps(claim.get("value"), ensure_ascii=False))
+        val = escape(_format_claim_value(claim))
         cur = escape(str(claim.get("currency") or "-"))
         vk = escape(str(claim.get("value_key") or ""))
         kind = escape(str(claim.get("kind") or ""))

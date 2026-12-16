@@ -403,3 +403,125 @@ def test_spaced_chinese_year_month_parses_correctly_on_synth_ecom_141(tmp_path: 
     assert claims_map["net_cents"] == 14100
     assert claims_map["refund_cents"] == 1900
     assert claims_map["paid_cents"] == 16000
+
+
+def test_html_report_formats_cent_claims_as_yuan_and_preserves_non_money_and_xss(tmp_path: Path) -> None:
+    result = {
+        "run_id": "run-yuan-01",
+        "execution_status": "completed",
+        "answer_outcome": "answered",
+        "summary": "Check yuan formatting & <b>escaping</b>",
+        "claims": [
+            {
+                "kind": "observed",
+                "value_key": "net_cents",
+                "value": 14500,
+                "unit": "cents",
+                "currency": "CNY",
+                "evidence_id": "run-yuan-01-ev01",
+            },
+            {
+                "kind": "derived",
+                "value_key": "delta_net_cents",
+                "value": -25000,
+                "unit": "cents",
+                "currency": "CNY",
+                "evidence_id": "run-yuan-01-ev01",
+            },
+            {
+                "kind": "observed",
+                "value_key": "small_negative_cents",
+                "value": -5,
+                "currency": "USD",
+                "evidence_id": "run-yuan-01-ev01",
+            },
+            {
+                "kind": "observed",
+                "value_key": "delta_paid_cents",
+                "value": 0,
+                "unit": "cents",
+                "currency": "CNY",
+                "evidence_id": "run-yuan-01-ev01",
+            },
+            {
+                "kind": "observed",
+                "value_key": "missing_day_count",
+                "value": 12,
+                "unit": "count",
+                "currency": None,
+                "evidence_id": "run-yuan-01-ev01",
+            },
+            {
+                "kind": "observed",
+                "value_key": "refund_explanation_ratio",
+                "value": 0.625,
+                "unit": "ratio",
+                "currency": None,
+                "evidence_id": "run-yuan-01-ev01",
+            },
+            {
+                "kind": "observed",
+                "value_key": "accounting_identity_ok",
+                "value": True,
+                "unit": "none",
+                "currency": "CNY",
+                "evidence_id": "run-yuan-01-ev01",
+            },
+            {
+                "kind": "observed",
+                "value_key": "top_reason",
+                "value": '<script>alert("xss")</script>',
+                "unit": "text",
+                "currency": None,
+                "evidence_id": "run-yuan-01-ev01",
+            },
+        ],
+        "limitations": [],
+    }
+    events = [
+        {
+            "payload": {
+                "evidence": [
+                    {
+                        "evidence_id": "run-yuan-01-ev01",
+                        "metric": "cohort_net_sales",
+                        "from": "2026-03-01",
+                        "to": "2026-04-01",
+                        "coverage": "complete",
+                        "scope_ref": "scope-all",
+                        "snapshot_sha256": "a" * 64,
+                        "values": {"net_cents": 14500},
+                    }
+                ]
+            }
+        }
+    ]
+    html = render_html_report(result=result, events=events)
+
+    assert "<td>145.00 CNY</td>" in html
+    assert "<td>-250.00 CNY</td>" in html
+    assert "<td>-0.05 USD</td>" in html
+    assert "<td>0.00 CNY</td>" in html
+    assert "<td>14500</td>" not in html
+    assert "<td>-25000</td>" not in html
+
+    # Non-money claims stay unscaled and properly serialized
+    assert "<td>12</td>" in html
+    assert "<td>0.625</td>" in html
+    assert "<td>true</td>" in html
+    assert "0.01 CNY" not in html
+
+    # XSS escaping and clickable evidence anchors remain intact
+    assert "<script>" not in html
+    assert "&lt;script&gt;alert(" in html
+    assert "&lt;b&gt;escaping&lt;/b&gt;" in html
+    assert '<a href="#ev-run-yuan-01-ev01">run-yuan-01-ev01</a>' in html
+    assert 'id="ev-run-yuan-01-ev01"' in html
+
+    # Real exported bundle also formats 14500 cents as 145.00 CNY in HTML claims table
+    req = strict_json_loads((CONTRACTS_DIR / "fixtures" / "valid_net_sales_direct" / "request.json").read_bytes())
+    exported = export_contract_v1_bundle(request_obj=req, out_dir=tmp_path / "yuan_145", contracts_dir=CONTRACTS_DIR)
+    bundle_html = render_html_report(result=exported.result, events=exported.events, manifest=exported.manifest)
+    assert "<td>145.00 CNY</td>" in bundle_html
+    assert "<td>160.00 CNY</td>" in bundle_html
+    assert "<td>15.00 CNY</td>" in bundle_html
