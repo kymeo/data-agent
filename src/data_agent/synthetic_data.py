@@ -178,6 +178,17 @@ SNAPSHOT_CATALOG: dict[str, SnapshotSpec] = {
             "net 65000, but partitions 2026-03-20..2026-03-31 are missing. Attribution must halt."
         ),
     ),
+    "ecom_50k_realistic": SnapshotSpec(
+        snapshot_id="snap-ecom-50k-realistic-v1",
+        scenario_name="ecom_50k_realistic",
+        as_of="2026-04-01T00:00:00+08:00",
+        description=(
+            "Deterministic 50,000-paid-order realistic snapshot across 2026-01..2026-03 featuring "
+            "5,900 multi-refund orders (2-3 succeeded refunds, +87,750,000 cents naive-JOIN inflation in 2026-03), "
+            "1,000 cross-month refunds (3,000,000 cents cohort vs cashflow divergence), missing 2026-01-15 partition, "
+            "refund-driven overall 2026-02->2026-03 drop (app product_defect surge), and web paid-driven decline."
+        ),
+    ),
 }
 
 
@@ -722,6 +733,174 @@ def _seed_demo_missing_data(conn: sqlite3.Connection) -> None:
     )
 
 
+def _seed_ecom_50k_realistic(conn: sqlite3.Connection) -> None:
+    """Populate 50,000 deterministic paid orders across 2026-01..2026-03 via bulk executemany."""
+    _populate_partitions(
+        conn,
+        [(2026, 1), (2026, 2), (2026, 3)],
+        missing_dates={"2026-01-15"},
+        missing_note="jan_15_partition_missing",
+    )
+
+    jan_dates = [d for d in _month_dates(2026, 1) if d != "2026-01-15"]
+    feb_dates = _month_dates(2026, 2)
+    mar_dates = _month_dates(2026, 3)
+    regions = ("east", "north", "south", "west")
+    categories_cycle = ("electronics", "apparel", "home")
+
+    order_rows: list[tuple[str, str, str, str, str, str, str, int, str]] = []
+    payment_rows: list[tuple[str, str, str, str, str, str, int, str]] = []
+    refund_rows: list[tuple[str, str, str, str, str, str, int, str, str]] = []
+
+    def _add_order(
+        order_id: str,
+        dates: list[str],
+        idx: int,
+        channel: str,
+        category: str,
+        paid_cents: int,
+    ) -> int:
+        day_idx = idx % len(dates)
+        paid_at = f"{dates[day_idx]}T{8 + (idx % 12):02d}:{(idx // 12) % 60:02d}:{idx % 60:02d}+08:00"
+        region = regions[idx % 4]
+        order_rows.append(
+            (order_id, paid_at, paid_at, channel, region, category, "paid", paid_cents, "CNY")
+        )
+        payment_rows.append(
+            (f"PAY-{order_id}", f"idem-pay-{order_id}", order_id, paid_at, paid_at, "succeeded", paid_cents, "CNY")
+        )
+        return day_idx
+
+    def _add_refund(
+        order_id: str,
+        seq_no: int,
+        refund_date: str,
+        hour: int,
+        idx: int,
+        amount_cents: int,
+        reason: str,
+        status: str = "succeeded",
+    ) -> None:
+        ref_id = f"REF-{order_id}-{seq_no}"
+        ref_at = f"{refund_date}T{hour:02d}:{idx % 60:02d}:{(seq_no * 10 + idx % 10) % 60:02d}+08:00"
+        refund_rows.append(
+            (ref_id, f"idem-ref-{order_id}-{seq_no}", order_id, ref_at, ref_at, status, amount_cents, "CNY", reason)
+        )
+
+    # --- 2026-01: 10,000 paid orders (missing partition 2026-01-15) ---
+    for ch, ch_code, count, ref_count, reason in (
+        ("app", "APP", 5_000, 500, "size_mismatch"),
+        ("web", "WEB", 3_000, 300, "quality_issue"),
+        ("mini_program", "MINI", 2_000, 200, "buyer_remorse"),
+    ):
+        for i in range(count):
+            oid = f"E50K-2601-{ch_code}-{i:05d}"
+            day_idx = _add_order(oid, jan_dates, i, ch, categories_cycle[i % 3], 10_000)
+            if i < ref_count:
+                _add_refund(oid, 1, jan_dates[day_idx], 20, i, 2_000, reason)
+
+    # --- 2026-02: 20,000 paid orders (complete 28 days) ---
+    # 2026-02 app: 10,000 orders @ 12,000 cents = 120,000,000 paid;
+    #   cohort refund 5,000,000 (1.2M same-mo + 0.8M multi-ref + 3.0M cross-month into Mar)
+    for i in range(10_000):
+        oid = f"E50K-2602-APP-{i:05d}"
+        cat = "electronics" if i < 5_000 else ("apparel" if i < 8_000 else "home")
+        day_idx = _add_order(oid, feb_dates, i, "app", cat, 12_000)
+        if i < 600:
+            _add_refund(oid, 1, feb_dates[day_idx], 20, i, 2_000, "size_mismatch")
+        elif i < 1_000:
+            _add_refund(oid, 1, feb_dates[day_idx], 20, i, 1_500, "product_defect")
+            _add_refund(oid, 2, feb_dates[min(day_idx + 1, len(feb_dates) - 1)], 21, i, 500, "price_protection")
+        elif i < 2_000:
+            # Cross-month refund settled in 2026-03 -> cohort vs cashflow divergence = 3,000,000 cents
+            _add_refund(oid, 1, mar_dates[4 + (i % 10)], 10 + (i % 8), i, 3_000, "cross_month_return")
+
+    # 2026-02 web: 6,000 orders -> 75,000,000 paid; 2,000,000 refund (all same-month) -> 73,000,000 net
+    for i in range(6_000):
+        oid = f"E50K-2602-WEB-{i:05d}"
+        if i < 3_000:
+            cat, paid = "electronics", 15_000
+        elif i < 5_000:
+            cat, paid = "home", 10_000
+        else:
+            cat, paid = "apparel", 10_000
+        day_idx = _add_order(oid, feb_dates, i, "web", cat, paid)
+        if i < 500:
+            _add_refund(oid, 1, feb_dates[day_idx], 20, i, 3_000, "quality_issue")
+        elif i < 750:
+            _add_refund(oid, 1, feb_dates[day_idx], 20, i, 1_200, "quality_issue")
+            _add_refund(oid, 2, feb_dates[min(day_idx + 1, len(feb_dates) - 1)], 21, i, 800, "logistics_delay")
+
+    # 2026-02 mini_program: 4,000 orders @ 10,000 cents = 40,000,000 paid; 1,000,000 refund -> 39,000,000 net
+    for i in range(4_000):
+        oid = f"E50K-2602-MINI-{i:05d}"
+        cat = "apparel" if i < 2_000 else ("home" if i < 3_000 else "electronics")
+        day_idx = _add_order(oid, feb_dates, i, "mini_program", cat, 10_000)
+        if i < 500:
+            _add_refund(oid, 1, feb_dates[day_idx], 20, i, 2_000, "buyer_remorse")
+
+    # --- 2026-03: 20,000 paid orders (complete 31 days) ---
+    # 2026-03 app: 10,000 orders @ 12,000 cents = 120,000,000 paid;
+    #   refund surge to 30,000,000 (+25,000,000 vs Feb), with 2,000 triple-refund & 3,000 double-refund orders
+    for i in range(10_000):
+        oid = f"E50K-2603-APP-{i:05d}"
+        cat = "electronics" if i < 5_000 else ("apparel" if i < 8_000 else "home")
+        day_idx = _add_order(oid, mar_dates, i, "app", cat, 12_000)
+        if i < 2_000:
+            _add_refund(oid, 1, mar_dates[day_idx], 20, i, 3_000, "product_defect")
+            _add_refund(oid, 2, mar_dates[min(day_idx + 1, len(mar_dates) - 1)], 21, i, 2_000, "product_defect")
+            _add_refund(oid, 3, mar_dates[min(day_idx + 2, len(mar_dates) - 1)], 22, i, 1_000, "logistics_delay")
+        elif i < 5_000:
+            _add_refund(oid, 1, mar_dates[day_idx], 20, i, 3_000, "product_defect")
+            _add_refund(oid, 2, mar_dates[min(day_idx + 1, len(mar_dates) - 1)], 21, i, 1_000, "price_protection")
+        elif i < 7_000:
+            _add_refund(oid, 1, mar_dates[day_idx], 20, i, 3_000, "logistics_delay")
+        elif i < 7_200:
+            _add_refund(oid, 1, mar_dates[day_idx], 20, i, 5_000, "withdrawn", status="cancelled")
+        elif i < 7_400:
+            _add_refund(oid, 1, mar_dates[day_idx], 20, i, 5_000, "gateway_error", status="failed")
+
+    # 2026-03 web: 5,000 orders -> 60,000,000 paid (-15,000,000 in electronics); 2,000,000 refund (flat) -> 58,000,000 net
+    for i in range(5_000):
+        oid = f"E50K-2603-WEB-{i:05d}"
+        if i < 2_000:
+            cat, paid = "electronics", 15_000
+        elif i < 4_000:
+            cat, paid = "home", 10_000
+        else:
+            cat, paid = "apparel", 10_000
+        day_idx = _add_order(oid, mar_dates, i, "web", cat, paid)
+        if i < 500:
+            _add_refund(oid, 1, mar_dates[day_idx], 20, i, 3_000, "quality_issue")
+        elif i < 750:
+            _add_refund(oid, 1, mar_dates[day_idx], 20, i, 1_200, "quality_issue")
+            _add_refund(oid, 2, mar_dates[min(day_idx + 1, len(mar_dates) - 1)], 21, i, 800, "logistics_delay")
+
+    # 2026-03 mini_program: 5,000 orders @ 10,000 cents = 50,000,000 paid (+10,000,000); 1,000,000 refund -> 49,000,000 net
+    for i in range(5_000):
+        oid = f"E50K-2603-MINI-{i:05d}"
+        cat = "apparel" if i < 2_500 else ("home" if i < 4_000 else "electronics")
+        day_idx = _add_order(oid, mar_dates, i, "mini_program", cat, 10_000)
+        if i < 500:
+            _add_refund(oid, 1, mar_dates[day_idx], 20, i, 2_000, "buyer_remorse")
+
+    conn.executemany(
+        "INSERT INTO orders (order_id, paid_at, ingested_at, channel, region, category, status, paid_amount_cents, currency) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        order_rows,
+    )
+    conn.executemany(
+        "INSERT INTO payment_events (event_id, idempotency_key, order_id, event_time, ingested_at, status, amount_cents, currency) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        payment_rows,
+    )
+    conn.executemany(
+        "INSERT INTO refunds (refund_id, idempotency_key, order_id, refund_at, ingested_at, status, refund_amount_cents, currency, reason) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        refund_rows,
+    )
+
+
 def build_snapshot(scenario: str, db_path: str | Path) -> BuiltSnapshot:
     """Create a fresh, deterministic, sealed SQLite snapshot at db_path for the named scenario."""
     if scenario not in SNAPSHOT_CATALOG:
@@ -766,6 +945,8 @@ def build_snapshot(scenario: str, db_path: str | Path) -> BuiltSnapshot:
             _seed_demo_paid_driven(conn)
         elif scenario == "demo_missing_data":
             _seed_demo_missing_data(conn)
+        elif scenario == "ecom_50k_realistic":
+            _seed_ecom_50k_realistic(conn)
         else:  # pragma: no cover - guarded above
             raise ValueError(f"Unhandled scenario: {scenario}")
         conn.commit()
