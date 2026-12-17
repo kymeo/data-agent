@@ -28,7 +28,14 @@ from data_agent.access import (
     resolve_trusted_scope,
 )
 from data_agent.env_config import LLMConfig, load_llm_config
-from data_agent.planner import InternalRunResult, RunPlanInput, StepRecord, ToolAttemptRecord
+from data_agent.planner import (
+    InternalRunResult,
+    RunPlanInput,
+    StepRecord,
+    ToolAttemptRecord,
+    _derive_intervals_from_question,
+    _detect_metric_in_question,
+)
 from data_agent.privacy import scan_sensitive_leaks
 from data_agent.sqlite_engine import ReadOnlySQLiteEngine
 from data_agent.time_money import HalfOpenInterval
@@ -73,7 +80,9 @@ Strict rules:
    - For single-period totals, call `query_metric`.
    - For period-over-period decline attribution: call `compare_periods`, then `breakdown_by_dimension(dimension="channel")`; if refund surge explains >=50% of the net drop, call `inspect_refund_composition` on the top declining channel; if paid decline drives the drop, call `breakdown_by_dimension(dimension="category")` on the top declining channel; finish with `reconcile_totals`.
    - If a request asks for an unauthorized metric/channel or PII/row-level fields (`user_id`, `phone`, `email`, `order_id`), attempt/respect governance refusal and return `answer_outcome: "refused"`, `claims: []`.
-   - If metric definition (cohort vs cashflow net sales) or time window is genuinely unspecified/ambiguous, return `answer_outcome: "clarification_required"`, `claims: []`, and a non-null `clarification` object.
+   - If the request explicitly marks the net sales basis as unspecified/ambiguous (e.g. says 未指定口径 or asks which basis), or omits the analysis time window with no date derivable from the question, return `answer_outcome: "clarification_required"`, `claims: []`, and a non-null `clarification` object.
+   - When the request says 净销售额 or net sales without a basis and is NOT flagged as ambiguous, apply the product default `cohort_net_sales@1` (payment-month basis) and note in `limitations` that `cashflow_net_sales@1` is separately available.
+   - For drilldown/attribution answers, include all observed claims from committed evidence, including `top_declining_group`, `top_reason` (when refund composition was inspected), `refund_explanation_ratio`, and `reconciled` from `reconcile_totals`.
 5. NEVER echo PII, secrets, API keys, privacy sentinels, or SQL statements in any output field.
 6. When ready to respond, stop calling tools and output ONLY a single valid JSON object (no markdown prose outside JSON):
 {
@@ -830,6 +839,65 @@ def _summarize_tool_result(res: ToolInvocationResult) -> str:
     return f"{res.tool} completed ({len(res.evidence)} evidence item(s))."
 
 
+_CLAIM_KEY_ALIASES: dict[str, str] = {
+    "total_net_delta_cents": "delta_net_cents",
+    "total_delta_net_cents": "delta_net_cents",
+    "net_delta_cents": "delta_net_cents",
+    "total_paid_delta_cents": "delta_paid_cents",
+    "total_delta_paid_cents": "delta_paid_cents",
+    "total_refund_delta_cents": "delta_refund_cents",
+    "total_delta_refund_cents": "delta_refund_cents",
+}
+
+
+def _claim_key_identity(value_key: str) -> str:
+    return _CLAIM_KEY_ALIASES.get(value_key, value_key)
+
+
+def _merge_missing_evidence_claims(
+    existing_claims: Sequence[Mapping[str, Any]],
+    extra_claims: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Backfill omitted claims with same-run evidence-derived claims without duplicating aliases."""
+    merged = [dict(c) for c in existing_claims]
+    seen = {_claim_key_identity(str(c.get("value_key") or "")) for c in merged}
+    for claim in extra_claims:
+        identity = _claim_key_identity(str(claim.get("value_key") or ""))
+        if identity in seen:
+            continue
+        merged.append(dict(claim))
+        seen.add(identity)
+    return merged
+
+
+def _metric_context_note(plan: RunPlanInput) -> str | None:
+    """Expose the governed default metric resolution to the live model (aligned with rule_baseline)."""
+    if plan.metric:
+        return None
+    resolved = _detect_metric_in_question(
+        plan.question, require_disambiguation=plan.require_metric_disambiguation
+    )
+    if resolved in (
+        "cohort_net_sales@1",
+        "cashflow_net_sales@1",
+        "paid_sales@1",
+        "refund_amount@1",
+        "refund_rate@1",
+    ):
+        if resolved == "cohort_net_sales@1":
+            return (
+                "default_metric: cohort_net_sales@1 (product default payment-month basis; "
+                "cashflow_net_sales@1 is separately available). Use it unless the user explicitly requested another basis."
+            )
+        return f"resolved_metric: {resolved} (governed metric resolved from the request wording)."
+    if resolved == "净销售额":
+        return (
+            "metric_note: 净销售额 is ambiguous between cohort_net_sales@1 and cashflow_net_sales@1; "
+            "ask the user to clarify with a structured clarification question."
+        )
+    return None
+
+
 class LiveModelAnalyticsRunner:
     """Multi-step OpenAI Function Calling analytics runner over `GovernedToolbox`."""
 
@@ -935,7 +1003,7 @@ class LiveModelAnalyticsRunner:
                 verification=verification,
             )
 
-        def _dispatch_tool(tool_name: str, raw_arguments: str) -> ToolInvocationResult:
+        def _dispatch_tool(tool_name: str, raw_arguments: str, *, is_retry: bool = False) -> ToolInvocationResult:
             nonlocal metric_version
             try:
                 parsed = json.loads(raw_arguments) if raw_arguments else {}
@@ -943,7 +1011,7 @@ class LiveModelAnalyticsRunner:
                     raise ValueError("Tool arguments must be a JSON object.")
             except (json.JSONDecodeError, ValueError) as exc:
                 sanitized_bad = {"scope_ref": scope.scope_ref}
-                b_err = toolbox._reserve_budget(tool_name or "unknown_tool", sanitized_bad)
+                b_err = toolbox._reserve_budget(tool_name or "unknown_tool", sanitized_bad, is_retry=is_retry)
                 if b_err is not None:
                     return b_err
                 return ToolInvocationResult(
@@ -958,7 +1026,7 @@ class LiveModelAnalyticsRunner:
 
             try:
                 if tool_name == "inspect_metric_definition":
-                    res = toolbox.inspect_metric_definition(str(parsed["metric"]))
+                    res = toolbox.inspect_metric_definition(str(parsed["metric"]), is_retry=is_retry)
                     if res.status == "ok" and "version" in res.data:
                         metric_version = str(res.data["version"])
                     return res
@@ -970,7 +1038,7 @@ class LiveModelAnalyticsRunner:
                         if isinstance(raw_tables, list) and raw_tables
                         else ("orders", "payment_events", "refunds")
                     )
-                    return toolbox.check_data_completeness(iv, tables=tables, cancel_event=plan.cancel_event)
+                    return toolbox.check_data_completeness(iv, tables=tables, cancel_event=plan.cancel_event, is_retry=is_retry)
                 if tool_name == "query_metric":
                     iv = _parse_half_open_dates(parsed.get("from"), parsed.get("to"))
                     return toolbox.query_metric(
@@ -979,7 +1047,7 @@ class LiveModelAnalyticsRunner:
                         channel=str(parsed["channel"]) if parsed.get("channel") else None,
                         region=str(parsed["region"]) if parsed.get("region") else None,
                         category=str(parsed["category"]) if parsed.get("category") else None,
-                        cancel_event=plan.cancel_event,
+                        cancel_event=plan.cancel_event, is_retry=is_retry,
                     )
                 if tool_name == "compare_periods":
                     cur_iv = _parse_half_open_dates(parsed.get("current_from"), parsed.get("current_to"))
@@ -991,7 +1059,7 @@ class LiveModelAnalyticsRunner:
                         channel=str(parsed["channel"]) if parsed.get("channel") else None,
                         region=str(parsed["region"]) if parsed.get("region") else None,
                         category=str(parsed["category"]) if parsed.get("category") else None,
-                        cancel_event=plan.cancel_event,
+                        cancel_event=plan.cancel_event, is_retry=is_retry,
                     )
                 if tool_name == "breakdown_by_dimension":
                     cur_iv = _parse_half_open_dates(parsed.get("from"), parsed.get("to"))
@@ -1008,7 +1076,7 @@ class LiveModelAnalyticsRunner:
                         channel=str(parsed["channel"]) if parsed.get("channel") else None,
                         region=str(parsed["region"]) if parsed.get("region") else None,
                         category=str(parsed["category"]) if parsed.get("category") else None,
-                        cancel_event=plan.cancel_event,
+                        cancel_event=plan.cancel_event, is_retry=is_retry,
                     )
                 if tool_name == "inspect_refund_composition":
                     cur_iv = _parse_half_open_dates(parsed.get("from"), parsed.get("to"))
@@ -1024,7 +1092,7 @@ class LiveModelAnalyticsRunner:
                         channel=str(parsed["channel"]) if parsed.get("channel") else None,
                         region=str(parsed["region"]) if parsed.get("region") else None,
                         category=str(parsed["category"]) if parsed.get("category") else None,
-                        cancel_event=plan.cancel_event,
+                        cancel_event=plan.cancel_event, is_retry=is_retry,
                     )
                 if tool_name == "reconcile_totals":
                     cur_iv = _parse_half_open_dates(parsed.get("from"), parsed.get("to"))
@@ -1038,11 +1106,11 @@ class LiveModelAnalyticsRunner:
                         str(parsed["dimension"]),
                         cur_iv,
                         previous_interval=prev_iv,
-                        cancel_event=plan.cancel_event,
+                        cancel_event=plan.cancel_event, is_retry=is_retry,
                     )
             except (KeyError, ValueError, TypeError) as exc:
                 sanitized_err = {"scope_ref": scope.scope_ref}
-                b_err = toolbox._reserve_budget(tool_name, sanitized_err)
+                b_err = toolbox._reserve_budget(tool_name, sanitized_err, is_retry=is_retry)
                 if b_err is not None:
                     return b_err
                 return ToolInvocationResult(
@@ -1056,7 +1124,7 @@ class LiveModelAnalyticsRunner:
                 )
 
             sanitized_unknown = {"scope_ref": scope.scope_ref}
-            b_err = toolbox._reserve_budget(tool_name or "unknown_tool", sanitized_unknown)
+            b_err = toolbox._reserve_budget(tool_name or "unknown_tool", sanitized_unknown, is_retry=is_retry)
             if b_err is not None:
                 return b_err
             return ToolInvocationResult(
@@ -1069,7 +1137,44 @@ class LiveModelAnalyticsRunner:
                 error={"code": "unknown_tool", "message": f"Tool {tool_name!r} is not registered.", "retryable": True},
             )
 
+        def _simulated_timeout_result(tool_name: str, raw_arguments: str) -> ToolInvocationResult:
+            """Mirror rule_baseline transient timeout: consume physical attempt 1, retry on attempt 2."""
+            try:
+                parsed = json.loads(raw_arguments) if raw_arguments else {}
+                if not isinstance(parsed, dict):
+                    parsed = {}
+            except json.JSONDecodeError:
+                parsed = {}
+            safe_args = {k: v for k, v in parsed.items() if isinstance(v, (str, int, float, bool, list))}
+            b_err = toolbox._reserve_budget(tool_name or "unknown_tool", safe_args, is_retry=False)
+            if b_err is not None:
+                return b_err
+            return ToolInvocationResult(
+                tool=tool_name or "unknown_tool",
+                tool_version=TOOL_VERSION,
+                status="timeout",
+                executed=True,
+                elapsed_ms=policy.query_timeout_ms,
+                sanitized_args=safe_args,
+                error={
+                    "code": "timeout",
+                    "message": "Query exceeded monotonic deadline and was cooperatively interrupted.",
+                    "retryable": True,
+                },
+            )
+
         # Build initial user context (strictly public request metadata)
+        resolved_cur_iv = plan.current_interval
+        resolved_prev_iv = plan.previous_interval
+        if resolved_cur_iv is None:
+            derived_cur, derived_prev = _derive_intervals_from_question(plan.question, as_of)
+            if derived_cur is not None:
+                resolved_cur_iv = derived_cur
+            if resolved_prev_iv is None and derived_prev is not None:
+                resolved_prev_iv = derived_prev
+        time_window_missing = resolved_cur_iv is None
+        metric_context_note = _metric_context_note(plan)
+
         context_lines = [
             f"Question: {plan.question}",
             f"as_of: {as_of}",
@@ -1078,13 +1183,15 @@ class LiveModelAnalyticsRunner:
         ]
         if plan.metric:
             context_lines.append(f"specified_metric: {plan.metric}")
-        if plan.current_interval is not None:
+        elif metric_context_note:
+            context_lines.append(metric_context_note)
+        if resolved_cur_iv is not None:
             context_lines.append(
-                f"current_interval: [{plan.current_interval.start_date_str}, {plan.current_interval.end_date_exclusive_str})"
+                f"current_interval: [{resolved_cur_iv.start_date_str}, {resolved_cur_iv.end_date_exclusive_str})"
             )
-        if plan.previous_interval is not None:
+        if resolved_prev_iv is not None:
             context_lines.append(
-                f"previous_interval: [{plan.previous_interval.start_date_str}, {plan.previous_interval.end_date_exclusive_str})"
+                f"previous_interval: [{resolved_prev_iv.start_date_str}, {resolved_prev_iv.end_date_exclusive_str})"
             )
         if plan.channel:
             context_lines.append(f"channel_filter: {plan.channel}")
@@ -1093,6 +1200,12 @@ class LiveModelAnalyticsRunner:
         if plan.require_metric_disambiguation:
             context_lines.append(
                 "note: If the metric term is ambiguous between cohort and cashflow net sales, ask for clarification."
+            )
+        if time_window_missing:
+            context_lines.append(
+                "time_window: UNSPECIFIED — the request omits the analysis time period. Do NOT guess a period; "
+                "return answer_outcome='clarification_required' with reason_code='MISSING_TIME_INTERVAL', "
+                "claims=[], and a clarification question asking which period to analyze."
             )
 
         messages: list[dict[str, Any]] = [
@@ -1159,16 +1272,18 @@ class LiveModelAnalyticsRunner:
 
             t_m0 = time.monotonic()
             call_timeout = max(min(cfg.timeout_seconds, remaining_s), 0.1)
+            request_kwargs: dict[str, Any] = {
+                "model": cfg.model,
+                "messages": messages,
+                "temperature": 0,
+                "timeout": call_timeout,
+                "extra_body": cfg.thinking_extra_body(),
+            }
+            if not time_window_missing:
+                request_kwargs["tools"] = GOVERNED_TOOL_SCHEMAS
+                request_kwargs["tool_choice"] = "auto"
             try:
-                resp = client.chat.completions.create(
-                    model=cfg.model,
-                    messages=messages,
-                    tools=GOVERNED_TOOL_SCHEMAS,
-                    tool_choice="auto",
-                    temperature=0,
-                    timeout=call_timeout,
-                    extra_body=cfg.thinking_extra_body(),
-                )
+                resp = client.chat.completions.create(**request_kwargs)
             except (TimeoutError, APITimeoutError) as exc:
                 elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
                 safe_err = _sanitize_free_text(
@@ -1256,6 +1371,19 @@ class LiveModelAnalyticsRunner:
 
             # Branch 1: Model requests governed tool call(s)
             if tool_calls:
+                if time_window_missing:
+                    return _make_live_result(
+                        execution_status="completed",
+                        answer_outcome="clarification_required",
+                        summary="Clarification required: please specify the analysis time interval.",
+                        claims=[],
+                        limitations=["Analysis time interval was not specified."],
+                        clarification={
+                            "question": "请明确需要查询的分析时间周期（例如 2026-03 或 2026-03 对比 2026-02）。",
+                            "options": ["2026-03", "2026-03 vs 2026-02"],
+                        },
+                        reason_code="clarification_missing_period",
+                    )
                 # Build OpenAI-protocol assistant message for conversation history
                 assistant_tc_payload = [
                     {
@@ -1324,19 +1452,31 @@ class LiveModelAnalyticsRunner:
                         },
                     )
 
-                    res = _dispatch_tool(t_name, t_args_raw)
+                    attempts: list[ToolAttemptRecord] = []
+                    if plan.simulate_timeout_retry_step == step_num:
+                        timeout_res = _simulated_timeout_result(t_name, t_args_raw)
+                        attempts.append(ToolAttemptRecord(attempt=1, result=timeout_res))
+                        if timeout_res.status == "timeout":
+                            res = _dispatch_tool(t_name, t_args_raw, is_retry=True)
+                            attempts.append(ToolAttemptRecord(attempt=2, result=res))
+                        else:
+                            res = timeout_res
+                    else:
+                        res = _dispatch_tool(t_name, t_args_raw)
+                        attempts.append(ToolAttemptRecord(attempt=1, result=res))
                     tool_versions[res.tool] = res.tool_version
                     step_rec = StepRecord(
                         step_id=step_id,
                         tool_call_id=tool_call_id,
                         tool_name=res.tool,
                         requested_args=dict(res.sanitized_args),
-                        attempts=[ToolAttemptRecord(attempt=1, result=res)],
+                        attempts=attempts,
                         decision_summary=f"Model {m_step_id} invoked {res.tool}.",
                     )
                     steps.append(step_rec)
                     timeline.append(("tool", len(steps) - 1))
-                    observed_tool_tokens.append(f"{step_id}:1")
+                    for att in attempts:
+                        observed_tool_tokens.append(f"{step_id}:{att.attempt}")
 
                     if primary_action is None:
                         primary_action = {
@@ -1416,6 +1556,18 @@ class LiveModelAnalyticsRunner:
                     },
                 )
 
+                if saw_denied and not succeeded_analytical:
+                    # Deterministic governance stop: denial already decides the outcome; spend no more budget.
+                    return _make_live_result(
+                        execution_status="completed",
+                        answer_outcome="refused",
+                        summary="Request refused under current authorization scope.",
+                        claims=[],
+                        limitations=["Access denied under current authorization scope."],
+                        clarification=None,
+                        reason_code="policy_denied",
+                    )
+
                 if tool_budget_hit:
                     # Inform model no further tool calls remain so next turn synthesizes cleanly
                     messages.append(
@@ -1459,7 +1611,29 @@ class LiveModelAnalyticsRunner:
             final_clarification: dict[str, Any] | None = None
 
             # Deterministic governance overrides (code-enforced truth, never trust LLM self-reporting blindly!)
-            if saw_denied and not succeeded_analytical and final_outcome in ("answered", "refused"):
+            if time_window_missing:
+                final_outcome = "clarification_required"
+                final_reason = "clarification_missing_period"
+                final_claims = []
+                q_str = _sanitize_free_text(
+                    (raw_clar or {}).get("question") if isinstance(raw_clar, dict) else None,
+                    fallback="请明确需要查询的分析时间周期（例如 2026-03 或 2026-03 对比 2026-02）。",
+                    secret_to_strip=cfg.api_key,
+                )
+                raw_opts = (raw_clar or {}).get("options") if isinstance(raw_clar, dict) else None
+                opts = [
+                    _sanitize_free_text(str(o), fallback="", secret_to_strip=cfg.api_key)
+                    for o in (raw_opts if isinstance(raw_opts, list) else [])
+                    if str(o).strip()
+                ]
+                opts = [o for o in opts if o]
+                final_clarification = {
+                    "question": q_str,
+                    "options": opts or ["2026-03", "2026-03 vs 2026-02"],
+                }
+                if "Analysis time interval was not specified." not in limitations:
+                    limitations.append("Analysis time interval was not specified.")
+            elif saw_denied and not succeeded_analytical and final_outcome in ("answered", "refused"):
                 final_outcome = "refused"
                 final_reason = "policy_denied"
                 final_claims = []
@@ -1504,13 +1678,16 @@ class LiveModelAnalyticsRunner:
                 }
             else:
                 # Answered / partial path: verify grounding, repair/backfill, enforce completeness & accounting!
-                if not final_claims and committed_evidence:
-                    # Only synthesize when analytical/completeness evidence actually exists in this run
+                if committed_evidence:
+                    # Deterministically backfill evidence-derived claims the model omitted (same-Run evidence only)
                     synth = _synthesize_claims_from_evidence(committed_evidence)
                     if synth:
-                        recheck = verify_grounded_claims(synth, committed_evidence, repair_from_evidence=True)
-                        final_claims = recheck.verified_claims
-                        verification = recheck
+                        if not final_claims:
+                            recheck = verify_grounded_claims(synth, committed_evidence, repair_from_evidence=True)
+                            final_claims = recheck.verified_claims
+                            verification = recheck
+                        else:
+                            final_claims = _merge_missing_evidence_claims(final_claims, synth)
 
                 if not verification.accounting_identity_ok:
                     final_outcome = "partial"

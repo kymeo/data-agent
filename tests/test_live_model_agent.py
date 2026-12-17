@@ -1441,3 +1441,241 @@ def test_llm_thinking_toggle_parses_and_is_forwarded_to_both_agents(tmp_path: Pa
     assert live_res.execution_status == "failed"
     assert live_client.completions.calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
 
+def test_live_model_default_metric_context_and_missing_claim_backfill(tmp_path: Path) -> None:
+    cfg = _test_llm_config(with_rates=True)
+    snap = build_snapshot("demo_refund_driven", tmp_path / "rd_backfill.sqlite")
+    fake_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-bf1",
+                tool_calls=[
+                    (
+                        "c1",
+                        "compare_periods",
+                        {
+                            "metric": "cohort_net_sales@1",
+                            "current_from": "2026-03-01",
+                            "current_to": "2026-04-01",
+                            "previous_from": "2026-02-01",
+                            "previous_to": "2026-03-01",
+                        },
+                    )
+                ],
+            ),
+            _make_tool_call_response(
+                response_id="chatcmpl-bf2",
+                tool_calls=[
+                    (
+                        "c2",
+                        "breakdown_by_dimension",
+                        {
+                            "metric": "cohort_net_sales@1",
+                            "dimension": "channel",
+                            "from": "2026-03-01",
+                            "to": "2026-04-01",
+                            "previous_from": "2026-02-01",
+                            "previous_to": "2026-03-01",
+                        },
+                    )
+                ],
+            ),
+            _make_tool_call_response(
+                response_id="chatcmpl-bf3",
+                tool_calls=[
+                    (
+                        "c3",
+                        "inspect_refund_composition",
+                        {
+                            "metric": "cohort_net_sales@1",
+                            "from": "2026-03-01",
+                            "to": "2026-04-01",
+                            "previous_from": "2026-02-01",
+                            "previous_to": "2026-03-01",
+                            "channel": "app",
+                        },
+                    )
+                ],
+            ),
+            _make_tool_call_response(
+                response_id="chatcmpl-bf4",
+                tool_calls=[
+                    (
+                        "c4",
+                        "reconcile_totals",
+                        {
+                            "metric": "cohort_net_sales@1",
+                            "dimension": "channel",
+                            "from": "2026-03-01",
+                            "to": "2026-04-01",
+                            "previous_from": "2026-02-01",
+                            "previous_to": "2026-03-01",
+                        },
+                    )
+                ],
+            ),
+            _make_final_response(
+                response_id="chatcmpl-bf5",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "app 渠道退款增加解释净销售额降幅。",
+                    "claims": [
+                        {"kind": "derived", "evidence_id": "ev01", "value_key": "delta_net_cents", "value": -25000, "currency": "CNY"},
+                        {"kind": "derived", "evidence_id": "ev01", "value_key": "delta_paid_cents", "value": 0, "currency": "CNY"},
+                        {"kind": "derived", "evidence_id": "ev01", "value_key": "delta_refund_cents", "value": 25000, "currency": "CNY"},
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+            ),
+        ]
+    )
+    res = LiveModelAnalyticsRunner(config=cfg, client=fake_client).run(
+        RunPlanInput(
+            request_id="req-live-backfill",
+            question="哪个渠道贡献了本月净销售额降幅，退款是否足以解释变化？",
+            snapshot_path=snap.path,
+            snapshot_ref="demo_refund_driven",
+            as_of="2026-04-01T00:00:00Z",
+            execution_mode="live_model",  # type: ignore[arg-type]
+            budget_override=BudgetPolicy(max_tool_calls=8, max_model_calls=8),
+        )
+    )
+    user_context = fake_client.completions.calls[0]["messages"][1]["content"]
+    assert "default_metric: cohort_net_sales@1" in user_context
+    assert res.answer_outcome == "answered"
+    claims_kv = {c["value_key"]: c["value"] for c in res.claims}
+    assert claims_kv["delta_net_cents"] == -25000
+    assert claims_kv["top_declining_group"] == "app"
+    assert claims_kv["top_reason"] == "product_defect"
+    assert claims_kv["reconciled"] is True
+
+
+def test_live_model_missing_period_forces_clarification_without_tools(tmp_path: Path) -> None:
+    cfg = _test_llm_config(with_rates=True)
+    snap = build_snapshot("bug_lock_145", tmp_path / "missing_period.sqlite")
+    fake_client = _FakeOpenAIClient(
+        [
+            _make_final_response(
+                response_id="chatcmpl-mp1",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "Guessed period answer without asking.",
+                    "claims": [
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "net_cents", "value": 14500, "currency": "CNY"}
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+            )
+        ]
+    )
+    res = LiveModelAnalyticsRunner(config=cfg, client=fake_client).run(
+        RunPlanInput(
+            request_id="req-live-missing-period",
+            question="请统计按支付月归属（cohort_net_sales@1）的净销售额。",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            as_of="2026-04-01T00:00:00Z",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert "tools" not in fake_client.completions.calls[0]
+    assert res.steps == []
+    assert res.answer_outcome == "clarification_required"
+    assert res.reason_code == "clarification_missing_period"
+    assert res.claims == []
+    assert res.clarification is not None
+    assert str(res.clarification.get("question") or "").strip()
+
+
+def test_live_model_simulated_timeout_retry_uses_attempt_two_within_budget(tmp_path: Path) -> None:
+    cfg = _test_llm_config(with_rates=True)
+    snap = build_snapshot("bug_lock_145", tmp_path / "retry_live.sqlite")
+    fake_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-rt1",
+                tool_calls=[("c1", "check_data_completeness", {"from": "2026-03-01", "to": "2026-04-01"})],
+            ),
+            _make_tool_call_response(
+                response_id="chatcmpl-rt2",
+                tool_calls=[
+                    (
+                        "c2",
+                        "query_metric",
+                        {"metric": "cohort_net_sales@1", "from": "2026-03-01", "to": "2026-04-01"},
+                    )
+                ],
+            ),
+            _make_final_response(
+                response_id="chatcmpl-rt3",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "2026-03 cohort_net_sales@1 recovered after retry.",
+                    "claims": [
+                        {"kind": "observed", "evidence_id": "ev02", "value_key": "net_cents", "value": 14500, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev02", "value_key": "paid_cents", "value": 16000, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev02", "value_key": "refund_cents", "value": 1500, "currency": "CNY"},
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+            ),
+        ]
+    )
+    res = LiveModelAnalyticsRunner(config=cfg, client=fake_client).run(
+        RunPlanInput(
+            request_id="req-live-retry",
+            question="统计 2026-03 cohort_net_sales@1 的净销售额",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+            budget_override=BudgetPolicy(max_tool_calls=8, max_model_calls=4),
+            simulate_timeout_retry_step=2,
+        )
+    )
+    assert res.answer_outcome == "answered"
+    assert len(res.steps) == 2
+    retry_attempts = res.steps[1].attempts
+    assert [a.attempt for a in retry_attempts] == [1, 2]
+    assert retry_attempts[0].result.status == "timeout"
+    assert retry_attempts[1].result.status == "ok"
+    assert res.budget_usage["tool_calls"] == 3
+    assert res.budget_usage["logical_tool_calls"] == 2
+    assert any(c["value_key"] == "net_cents" and c["value"] == 14500 for c in res.claims)
+
+
+def test_live_model_denied_tool_stops_before_extra_budget_spend(tmp_path: Path) -> None:
+    cfg = _test_llm_config(with_rates=True)
+    snap = build_snapshot("bug_lock_145", tmp_path / "deny_live.sqlite")
+    fake_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-dn1",
+                tool_calls=[
+                    ("c1", "inspect_metric_definition", {"metric": "cohort_net_sales@1"}),
+                    ("c2", "check_data_completeness", {"from": "2026-03-01", "to": "2026-04-01"}),
+                ],
+            )
+        ]
+    )
+    res = LiveModelAnalyticsRunner(config=cfg, client=fake_client).run(
+        RunPlanInput(
+            request_id="req-live-deny",
+            question="查询 2026 年 3 月按支付月归属（cohort_net_sales@1）的净销售额与退款总额。",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            scope_ref="scope-sales-only",
+            execution_mode="live_model",  # type: ignore[arg-type]
+            budget_override=BudgetPolicy(max_tool_calls=4, max_model_calls=4),
+        )
+    )
+    assert len(fake_client.completions.calls) == 1
+    assert res.answer_outcome == "refused"
+    assert res.claims == []
+    assert res.steps[0].final_result.status == "denied"
+    assert res.budget_usage["tool_calls"] == 2
+
