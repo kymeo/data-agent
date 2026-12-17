@@ -228,6 +228,7 @@ class LLMConfig:
     input_cents_per_1m: int | None = None
     output_cents_per_1m: int | None = None
     timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
+    thinking: str | None = None
 
     @property
     def base_url_host(self) -> str:
@@ -242,6 +243,12 @@ class LLMConfig:
             "base_url_host": self.base_url_host,
             "timeout_seconds": self.timeout_seconds,
         }
+
+    def thinking_extra_body(self) -> dict[str, Any] | None:
+        """Return OpenAI SDK `extra_body` toggling provider thinking mode when configured."""
+        if self.thinking in ("enabled", "disabled"):
+            return {"thinking": {"type": self.thinking}}
+        return None
 
     def __repr__(self) -> str:
         return (
@@ -286,6 +293,12 @@ def load_llm_config(
     input_rate = _parse_optional_nonneg_int(merged, "LLM_INPUT_CENTS_PER_1M")
     output_rate = _parse_optional_nonneg_int(merged, "LLM_OUTPUT_CENTS_PER_1M")
     timeout_s = _parse_positive_float(merged, "LLM_TIMEOUT_SECONDS", DEFAULT_LLM_TIMEOUT_SECONDS)
+    raw_thinking = _first_non_empty(merged, ("LLM_THINKING",))
+    thinking: str | None = None
+    if raw_thinking is not None:
+        thinking = raw_thinking.strip().lower()
+        if thinking not in ("enabled", "disabled"):
+            raise ValueError("Environment variable LLM_THINKING must be 'enabled' or 'disabled'.")
 
     return LLMConfig(
         api_key=api_key,
@@ -295,6 +308,7 @@ def load_llm_config(
         input_cents_per_1m=input_rate,
         output_cents_per_1m=output_rate,
         timeout_seconds=timeout_s,
+        thinking=thinking,
     )
 
 

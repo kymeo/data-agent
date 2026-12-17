@@ -1390,3 +1390,54 @@ def test_cli_baseline_flag_parsing_and_missing_key_error(
     captured = capsys.readouterr()
     assert "LLM_API_KEY" in captured.err
 
+
+def test_llm_thinking_toggle_parses_and_is_forwarded_to_both_agents(tmp_path: Path) -> None:
+    from data_agent.bare_sql_agent import BareTextToSQLRunner
+
+    cfg = load_llm_config(
+        load_dotenv=False,
+        environ={
+            "LLM_API_KEY": "sk-testunit0123456789abcdef0123456789",
+            "LLM_BASE_URL": "https://api.minimax.cn/v1",
+            "LLM_MODEL": "DeepSeek-Flash",
+            "LLM_THINKING": "disabled",
+        },
+    )
+    assert cfg.thinking == "disabled"
+    assert cfg.thinking_extra_body() == {"thinking": {"type": "disabled"}}
+
+    default_cfg = load_llm_config(
+        load_dotenv=False,
+        environ={"LLM_API_KEY": "sk-testunit0123456789abcdef0123456789"},
+    )
+    assert default_cfg.thinking is None
+    assert default_cfg.thinking_extra_body() is None
+
+    with pytest.raises(ValueError):
+        load_llm_config(
+            load_dotenv=False,
+            environ={
+                "LLM_API_KEY": "sk-testunit0123456789abcdef0123456789",
+                "LLM_THINKING": "sometimes",
+            },
+        )
+
+    snap = build_snapshot("bug_lock_145", tmp_path / "thinking_toggle.sqlite")
+    plan = RunPlanInput(
+        request_id="req-thinking",
+        question="2026-03 净销售额是多少？",
+        snapshot_path=snap.path,
+        snapshot_ref="bug_lock_145",
+        execution_mode="live_model",  # type: ignore[arg-type]
+    )
+
+    bare_client = _FakeOpenAIClient([RuntimeError("stop after capturing request kwargs")])
+    bare_res = BareTextToSQLRunner(config=cfg, client=bare_client).run(plan)
+    assert bare_res.execution_status == "failed"
+    assert bare_client.completions.calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+
+    live_client = _FakeOpenAIClient([RuntimeError("stop after capturing request kwargs")])
+    live_res = LiveModelAnalyticsRunner(config=cfg, client=live_client).run(plan)
+    assert live_res.execution_status == "failed"
+    assert live_client.completions.calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+

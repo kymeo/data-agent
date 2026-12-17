@@ -1167,6 +1167,7 @@ class LiveModelAnalyticsRunner:
                     tool_choice="auto",
                     temperature=0,
                     timeout=call_timeout,
+                    extra_body=cfg.thinking_extra_body(),
                 )
             except (TimeoutError, APITimeoutError) as exc:
                 elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
