@@ -133,7 +133,8 @@ def test_cli_run_suite_honestly_reports_missing_llm_key_as_exit_2(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
     for var in ("LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY"):
-        monkeypatch.delenv(var, raising=False)
+        # Empty string overrides any local `.env` so the missing-key path is hermetic.
+        monkeypatch.setenv(var, "")
 
     rc = cli_main(
         [
