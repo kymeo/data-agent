@@ -94,8 +94,8 @@
 | C `live_model` | `llm_agent.py`，OpenAI Function Calling 调 7 个治理工具 | 加事后确定性 claim 复核 |
 
 - A 即使是裸 SQL，也只能在三层只读连接里执行，导出时只保留 SQL 的 SHA-256 指纹。
-- **2026-12-17 实测（DeepSeek-Flash，`temperature=0`，`LLM_THINKING=disabled`，18 题 `dev_v1`，同一轮 `run-suite`，报告 `docs/compare_report.html`）**：B **18/18**；A 四维全过 **0/18**（数值 Result 6/18 正确、Evidence 4/17、Trajectory 2/18，2 题越权触发安全阻断）；C **11/18（61.1%）**（Result 11/18、Evidence 11/15、Trajectory 14/18、Behavior 17/18，隐私泄漏 0）。
-- C 的 7 题失败：4 题口径歧义时误选 `cashflow_net_sales@1` 且漏 channel/`top_reason` claims；2 题恢复题未触发物理重试（`simulate_timeout_retry_step` 仅规则基线实现）；1 题缺时间窗未先澄清、1 题越权拒绝前多调工具耗尽预算。结论：受控工具 + 证据复核守住了隐私与大部分证据链，但小模型在 45s 预算内的多步口径纪律仍有明显差距，规则基线仍是确定性下限。`dev_v1` 是开发集，不代表 held-out 泛化。
+- **2026-12-17 实测（DeepSeek-Flash，`temperature=0`，`LLM_THINKING=disabled`，18 题 `dev_v1`，同一轮 `run-suite`，报告 `docs/compare_report.html`，suite `suite_ab76b560d884`）**：B **18/18**；A 四维全过 **0/18**（数值 Result 6/18 正确、Evidence 4/17、Trajectory 2/18，2 题越权触发安全阻断）；C **18/18**（Result 13 pass / 5 n/a、Evidence 14/14、Trajectory 18/18、Behavior 18/18，隐私泄漏 0，平均 4.89 次工具尝试、11,604 tokens/题）。
+- C 的首轮实测是 **11/18**，7 题失败分成 5 类治理缺口：4 题口径歧义时误选 `cashflow_net_sales@1` 且漏 channel/`top_reason` claims；2 题恢复题未触发物理重试（`simulate_timeout_retry_step` 仅规则基线实现）；1 题缺时间窗未先澄清；1 题越权拒绝前多调工具耗尽预算。修复（默认口径对齐 + claim 回填、缺时间窗前置澄清、越权拒绝立即收口、`live_model` 接物理重试）后同一 `dev_v1` 未换题复测 **18/18**。面试要点：先用首轮失败定位治理缺口，再用确定性守卫 + 证据复核补上，而不是换题或放宽金标；`dev_v1` 是开发集，不代表 held-out 泛化，规则基线仍是可复现的确定性下限。
 
 ### 9. `check_data_completeness` 的缓存为什么限定在单次 Run，且不缓存错误？
 
@@ -162,12 +162,12 @@ uv run pytest -q tests/test_readonly_and_tools.py::test_privacy_guard_catches_sq
 
    预期：`6 passed`（导出侧与评测侧的哨兵 / 密钥 / 原始 SQL 扫描，加评测隔离与零金标泄漏）。
 
-### 脚本 4：18 题 E2E 评测与 A/B/C 报告（约 45 秒）
+### 脚本 4：18 题 E2E 评测与 A/B/C 报告（仅 B 约 45 秒；含真实 A/C 约 5–6 分钟）
 
 1. 仓库内 `docs/compare_report.html` 是 2026-12-17 真跑 A/B/C 的结果。要现场重跑：
    - 有 `.env` Key：`uv run eval-suite run-suite --systems bare_sql,rule_baseline,live_model --html-out docs/compare_report.html`
    - 无 Key（只跑离线 B）：`uv run eval-suite run-suite --systems rule_baseline --include-abc-slots --html-out docs/compare_report.html`
-   预期：B `18/18`、1-to-N 拦截 `4/4`、越权 / PII 拦截 `2/2`、证据有效 `14/14`、泄漏 0；有 Key 时 A 四维全过 `0/18`、C `11/18`。延迟随机器波动，本轮仓库内报告 B 为 P50 191 ms / P95 931 ms。
+   预期：B `18/18`、1-to-N 拦截 `4/4`、越权 / PII 拦截 `2/2`、证据有效 `14/14`、泄漏 0；有 Key 时 A 四维全过 `0/18`、C `18/18`。延迟随机器波动，本轮仓库内报告 B 为 P50 187 ms / P95 1003 ms。
 2. 回到页面点 **评测对比报告** 标签 → **刷新报告**。
-   预期：仓库内报告三列均已实测（A 0/18、B 18/18、C 11/18）；无 Key 重跑则 A / C 显示“Pending LLM API Key”，数值为空。
+   预期：仓库内报告三列均已实测（A 0/18、B 18/18、C 18/18）；无 Key 重跑则 A / C 显示“Pending LLM API Key”，数值为空。
 3. 讲解：每题都经过子进程运行 → 产物校验 → 私有金标打分；A / B / C 同题同打分器，唯一差别是模型能看到什么、受什么约束。

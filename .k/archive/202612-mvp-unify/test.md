@@ -29,3 +29,8 @@
 - **C 失败题（case_05/06/11/12/15/16/18）**: 05/06/12/18 口径歧义误选 `cashflow_net_sales@1` 且漏 channel/`top_reason` claims；11/12 `EXPECTED_RETRY_NOT_OBSERVED`（`simulate_timeout_retry_step` 仅 planner 实现，live_model 未接）；15 缺时间窗未先澄清耗尽 tool budget；16 已 refused 但拒绝前多调工具触发 `TOOL_BUDGET_EXCEEDED`
 - **回归**: 全量 `pytest -q` **93 passed / 0 skipped**（新增 `LLM_THINKING` 解析与透传单测；missing-key CLI 测试改为显式清空 Key 环境变量隔离本地 `.env`）
 - **文档同步**: `README.md`、`docs/INTERVIEW_GUIDE.md`、`docs/compare_report.html` 已改为实测口径（无 Pending LLM API Key）
+
+## 修复轮补记（2026-12-17 晚）
+- **修复范围**: 针对首轮 C 的 7 道失败（case_05/06/11/12/15/16/18）修复治理缺口：默认口径对齐 `cohort_net_sales@1` + 同 Run 证据 claim 回填；缺时间窗先澄清不猜；越权拒绝立即收口；`simulate_timeout_retry_step` 接入 `live_model` 物理重试（attempt 1 timeout + attempt 2 fresh span）。
+- **回归**: 全量 `pytest -q` **97 passed / 0 skipped**（新增 4 项回归测试）；7 题定向真跑全部 pass；完整 A/B/C 复跑 suite `suite_ab76b560d884`：A `bare_sql` **0/18**（P50 6716 ms / P95 9900 ms，1021.4 tokens/题）、B `rule_baseline` **18/18**（P50 187 ms / P95 1003 ms）、C `live_model` **18/18**（P50 11767 ms / P95 15533 ms，4.89 次工具尝试、11604.2 tokens/题，隐私泄漏 0，cost `null`）；`docs/compare_report.html` 0 处 Pending。
+- **仓库公开**: `kymeo/data-agent` 已设为公开（公开前扫描 109 tracked 文件：无 `.env`、无真实 Key、无本地路径；仅测试内假 Key）。

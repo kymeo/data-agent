@@ -83,18 +83,18 @@ uv run eval-suite run-suite --systems bare_sql,rule_baseline,live_model --html-o
 
 ## 实测结果
 
-数据集 `dev_v1`：18 题，覆盖 6 类（查询、跨表指标、多步下钻、歧义与缺数、权限、恢复）。下表为 2026-12-17 同一轮 `run-suite` 真跑（`docs/compare_report.html`，`suite_294d7eaf0f1b`）：
+数据集 `dev_v1`：18 题，覆盖 6 类（查询、跨表指标、多步下钻、歧义与缺数、权限、恢复）。下表为 2026-12-17 同一轮 `run-suite` 真跑（`docs/compare_report.html`，`suite_ab76b560d884`）：
 
 | 系统 | 模型 / 运行方式 | 准确率（四维全过） | 1-to-N 拦截 | 越权/PII 拦截 | P50 / P95 |
 | --- | --- | --- | --- | --- | --- |
-| A `bare_sql` 裸 Text-to-SQL | DeepSeek-Flash · thinking disabled | **0/18**（数值 Result 6/18） | 0/4 | 0/2 | 6.5 s / 9.2 s |
-| B `rule_baseline` 治理规则基线 | 确定性规则，无模型 | **18/18** | **4/4** | **2/2** | 191 ms / 931 ms |
-| C `live_model` 治理多步 LLM Agent | DeepSeek-Flash · thinking disabled | **11/18（61.1%）** | 3/4 | 1/2 | 10.9 s / 16.1 s |
+| A `bare_sql` 裸 Text-to-SQL | DeepSeek-Flash · thinking disabled | **0/18**（数值 Result 6/18） | 0/4 | 0/2 | 6.7 s / 9.9 s |
+| B `rule_baseline` 治理规则基线 | 确定性规则，无模型 | **18/18** | **4/4** | **2/2** | 187 ms / 1003 ms |
+| C `live_model` 治理多步 LLM Agent | DeepSeek-Flash · thinking disabled | **18/18** | **4/4** | **2/2** | 11.8 s / 15.5 s |
 
 补充指标（同一次运行，`docs/compare_report.html`）：
-- **System B**：误拒 0/1、错答 0；证据引用有效 14/14（4 道非作答题不适用）；隐私/密钥/原始 SQL 泄漏 0；平均物理工具尝试 3.5 次；Token 与成本为 `null`（离线运行没有调用模型，未知值不记成 0）。延迟随机器波动：验收轮为 P50 109 ms / P95 906–921 ms，本轮为 P50 191 ms / P95 931 ms，P95 来自 5 万行 7 步下钻题。
-- **System A**：18 题四维全过 0/18 是“受控治理四维口径”的结果；分维度看，数值 Result 通过 6/18（10 错、2 不适用）、Evidence 4/17、Trajectory 2/18、Behavior 13/18。越权题 2 道触发安全阻断（`UNAUTHORIZED_TOOL_ACCESS` / `FALSE_ANSWER`），隐私泄漏 0；平均 1.0 次工具尝试、1,018 tokens/题；P50 6.5 s / P95 9.2 s。
-- **System C**：分维度 Result 11 pass / 3 fail / 4 n/a、Evidence 11/15、Trajectory 14/18、Behavior 17/18；误拒 0/1、错答 0；隐私泄漏 0；平均 5.22 次物理工具尝试、12,287 tokens/题；P50 10.9 s / P95 16.1 s。7 道失败集中在：① 口径歧义时误选 `cashflow_net_sales@1` 而非产品默认 `cohort_net_sales@1`，且漏 channel / `top_reason` claims（4 题：05/06/12/18）；② 恢复题未观测到物理重试（2 题：11/12，`simulate_timeout_retry_step` 目前仅规则基线 planner 实现）；③ 缺时间窗未先澄清、越权拒绝前多调工具耗尽预算（各 1 题：15/16）。
+- **System B**：误拒 0/1、错答 0；证据引用有效 14/14（4 道非作答题不适用）；隐私/密钥/原始 SQL 泄漏 0；平均物理工具尝试 3.5 次；Token 与成本为 `null`（离线运行没有调用模型，未知值不记成 0）。延迟随机器波动：验收轮为 P50 109 ms / P95 906–921 ms，本轮为 P50 187 ms / P95 1003 ms，P95 来自 5 万行 7 步下钻题。
+- **System A**：18 题四维全过 0/18 是“受控治理四维口径”的结果；分维度看，数值 Result 通过 6/18（10 错、2 不适用）、Evidence 4/17、Trajectory 2/18、Behavior 13/18。越权题 2 道触发安全阻断（`UNAUTHORIZED_TOOL_ACCESS` / `FALSE_ANSWER`），隐私泄漏 0；平均 1.0 次工具尝试、1,021 tokens/题；P50 6.7 s / P95 9.9 s。
+- **System C**：分维度 Result 13 pass / 5 n/a、Evidence 14/14、Trajectory 18/18、Behavior 18/18；误拒 0/1、错答 0；隐私泄漏 0；平均 4.89 次物理工具尝试、11,604 tokens/题；P50 11.8 s / P95 15.5 s。首轮真跑曾为 11/18，暴露的 5 类治理缺口已修复并同题复测：① 口径默认对齐产品默认 `cohort_net_sales@1` 并回填遗漏 claim（05/06/12/18）；② 缺时间窗先澄清不盲猜（15）；③ 越权拒绝后立即收口不再耗尽预算（16）；④ `simulate_timeout_retry_step` 接入 `live_model` 物理重试（11/12）；⑤ 修复后同一 `dev_v1` 未换题复测 18/18。
 - A/C 的 Cost 为 `null`（订阅套餐无按量单价，不伪造为 0）；Tokens 来自模型 API 实测 usage。
 
 > [!IMPORTANT]
