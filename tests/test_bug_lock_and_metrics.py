@@ -200,3 +200,104 @@ def test_data_quality_anomaly_detection_conflicting_duplicate_and_exceeding_paid
     comp, _ = engine.check_data_completeness(HalfOpenInterval.from_year_month("2026-03"))
     assert "conflicting_duplicate_refund" in comp["data_quality_anomalies"]
     assert "refund_exceeds_paid" in comp["data_quality_anomalies"]
+
+
+def test_cashflow_and_refund_composition_exclude_paid_orders_without_succeeded_payment_event(
+    tmp_path: Path,
+) -> None:
+    snap = build_snapshot("bug_lock_145", tmp_path / "orphan_paid_order.sqlite")
+    # Inject:
+    # 1) A status='paid' order with NO payment_events row + a succeeded refund (2500 cents)
+    # 2) A status='paid' order with only a 'failed' payment_events row + a succeeded refund (1200 cents)
+    # 3) A status='paid' order with a succeeded payment_event ingested AFTER as_of + a succeeded refund (900 cents)
+    conn = sqlite3.connect(str(snap.path))
+    try:
+        conn.execute(
+            "INSERT INTO orders (order_id, paid_at, ingested_at, channel, region, category, status, paid_amount_cents, currency) "
+            "VALUES ('ORD-NO-PE', '2026-03-10T10:00:00+08:00', '2026-03-10T10:00:00+08:00', "
+            "'web', 'east', 'electronics', 'paid', 7000, 'CNY')"
+        )
+        conn.execute(
+            "INSERT INTO refunds (refund_id, idempotency_key, order_id, refund_at, ingested_at, status, refund_amount_cents, currency, reason) "
+            "VALUES ('REF-NO-PE', 'idem-ref-no-pe', 'ORD-NO-PE', '2026-03-15T10:00:00+08:00', "
+            "'2026-03-15T10:00:00+08:00', 'succeeded', 2500, 'CNY', 'orphan_no_payment_event')"
+        )
+        conn.execute(
+            "INSERT INTO orders (order_id, paid_at, ingested_at, channel, region, category, status, paid_amount_cents, currency) "
+            "VALUES ('ORD-FAILED-PE', '2026-03-11T10:00:00+08:00', '2026-03-11T10:00:00+08:00', "
+            "'app', 'north', 'apparel', 'paid', 4000, 'CNY')"
+        )
+        conn.execute(
+            "INSERT INTO payment_events (event_id, idempotency_key, order_id, event_time, ingested_at, status, amount_cents, currency) "
+            "VALUES ('PE-FAILED-1', 'idem-pe-failed-1', 'ORD-FAILED-PE', '2026-03-11T10:00:00+08:00', "
+            "'2026-03-11T10:00:00+08:00', 'failed', 4000, 'CNY')"
+        )
+        conn.execute(
+            "INSERT INTO refunds (refund_id, idempotency_key, order_id, refund_at, ingested_at, status, refund_amount_cents, currency, reason) "
+            "VALUES ('REF-FAILED-PE', 'idem-ref-failed-pe', 'ORD-FAILED-PE', '2026-03-16T10:00:00+08:00', "
+            "'2026-03-16T10:00:00+08:00', 'succeeded', 1200, 'CNY', 'orphan_failed_payment_event')"
+        )
+        conn.execute(
+            "INSERT INTO orders (order_id, paid_at, ingested_at, channel, region, category, status, paid_amount_cents, currency) "
+            "VALUES ('ORD-LATE-INGEST', '2026-03-12T10:00:00+08:00', '2026-04-02T00:00:00+08:00', "
+            "'mini_program', 'south', 'home', 'paid', 5000, 'CNY')"
+        )
+        conn.execute(
+            "INSERT INTO payment_events (event_id, idempotency_key, order_id, event_time, ingested_at, status, amount_cents, currency) "
+            "VALUES ('PE-LATE-1', 'idem-pe-late-1', 'ORD-LATE-INGEST', '2026-03-12T10:00:00+08:00', "
+            "'2026-03-12T10:00:00+08:00', 'succeeded', 5000, 'CNY')"
+        )
+        conn.execute(
+            "INSERT INTO refunds (refund_id, idempotency_key, order_id, refund_at, ingested_at, status, refund_amount_cents, currency, reason) "
+            "VALUES ('REF-LATE-INGEST', 'idem-ref-late-ingest', 'ORD-LATE-INGEST', '2026-03-17T10:00:00+08:00', "
+            "'2026-03-17T10:00:00+08:00', 'succeeded', 900, 'CNY', 'late_ingested_order')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    engine = ReadOnlySQLiteEngine(snap.path)
+    mar = HalfOpenInterval.from_year_month("2026-03")
+    toolbox = GovernedToolbox(
+        engine, resolve_trusted_scope("scope-all"), BudgetTracker(resolve_budget_policy("default-m1"))
+    )
+
+    # 1. Cashflow period totals must exclude all three invalid orders and their refunds (exact 14500 net)
+    cf_tot, _ = engine.query_period_totals(time_basis="event_time", interval=mar)
+    assert cf_tot["paid_cents"] == 16000
+    assert cf_tot["refund_cents"] == 1500
+    assert cf_tot["net_cents"] == 14500
+
+    # 2. Cashflow dimension breakdown must match totals and exclude all orphan refunds & channels
+    cf_bd, cf_trunc, _ = engine.query_dimension_breakdown(
+        time_basis="event_time", dimension="channel", interval=mar
+    )
+    assert cf_trunc is False
+    assert sum(r["paid_cents"] for r in cf_bd) == 16000
+    assert sum(r["refund_cents"] for r in cf_bd) == 1500
+    assert sum(r["net_cents"] for r in cf_bd) == 14500
+    assert "mini_program" not in {r["group_key"] for r in cf_bd}
+
+    # 3. Refund composition (both event_time and payment_time) must exclude all orphan/late orders
+    for basis in ("event_time", "payment_time"):
+        ref_items, ref_trunc, _ = engine.query_refund_composition(time_basis=basis, interval=mar)
+        assert ref_trunc is False
+        assert sum(r["refund_cents"] for r in ref_items) == 1500
+        reasons = {r["reason"] for r in ref_items}
+        assert "orphan_no_payment_event" not in reasons
+        assert "orphan_failed_payment_event" not in reasons
+        assert "late_ingested_order" not in reasons
+
+    # 4. reconcile_totals conservation holds for both cashflow and cohort metrics
+    rec_cf = toolbox.reconcile_totals("cashflow_net_sales@1", "channel", mar)
+    assert rec_cf.status == "ok"
+    assert rec_cf.data["reconciled"] is True
+    assert all(rec_cf.data["checks"].values())
+    assert rec_cf.data["current_net_cents"] == 14500
+
+    rec_coh = toolbox.reconcile_totals("cohort_net_sales@1", "channel", mar)
+    assert rec_coh.status == "ok"
+    assert rec_coh.data["reconciled"] is True
+    assert all(rec_coh.data["checks"].values())
+    assert rec_coh.data["current_net_cents"] == 14500
+

@@ -51,13 +51,23 @@ def _clear_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key, raising=False)
 
 
-def test_existing_endpoints_remain_backwards_compatible() -> None:
+def test_existing_endpoints_remain_backwards_compatible(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clear_llm_env(monkeypatch)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("# empty\nLLM_API_KEY=\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(api_mod, "_DEFAULT_ENV_FILE", empty_env)
+
     client = TestClient(app)
 
     r_health = client.get("/health")
     assert r_health.status_code == 200
-    assert r_health.json()["status"] == "ok"
-    assert r_health.json()["mode"] == "offline"
+    health_body = r_health.json()
+    assert health_body["status"] == "ok"
+    assert health_body["mode"] == "offline"
+    assert health_body["live_model_configured"] is False
+    assert health_body["default_execution_mode"] == "rule_baseline"
 
     r_metrics = client.get("/metrics")
     assert r_metrics.status_code == 200
@@ -638,5 +648,242 @@ def test_chat_sse_live_model_real_runner_streams_callbacks_and_yuan(
     assert claims["net_cents"]["display_value"] == "145.00 CNY"
     sec = [p for n, p in frames if n == "security"][-1]["checks"]
     assert sec["accounting_identity"]["status"] == "passed"
+
+
+def test_health_reflects_live_and_offline_config_without_key_leak(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clear_llm_env(monkeypatch)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("LLM_API_KEY=\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(api_mod, "_DEFAULT_ENV_FILE", empty_env)
+
+    client = TestClient(app)
+    r_off = client.get("/health")
+    assert r_off.status_code == 200
+    off_body = r_off.json()
+    assert off_body["status"] == "ok"
+    assert off_body["mode"] == "offline"
+    assert off_body["live_model_configured"] is False
+    assert off_body["default_execution_mode"] == "rule_baseline"
+
+    monkeypatch.setenv("LLM_API_KEY", "sk-health-secret-token-123456")
+    r_live = client.get("/health")
+    assert r_live.status_code == 200
+    live_body = r_live.json()
+    assert live_body["status"] == "ok"
+    assert live_body["mode"] == "live"
+    assert live_body["live_model_configured"] is True
+    assert live_body["default_execution_mode"] == "live_model"
+    assert "sk-health-secret" not in r_live.text
+    assert "api_key" not in r_live.text.lower()
+
+
+def test_chat_sse_forwards_attempt_and_marks_interrupted_on_retry_and_cancelled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify SSE forwards `attempt` in tool_start/tool_result and marks progress_interrupt_guard blocked."""
+    from data_agent.planner import InternalRunResult, StepRecord, ToolAttemptRecord
+    from data_agent.tools import ToolInvocationResult
+
+    _clear_llm_env(monkeypatch)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("LLM_API_KEY=\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(api_mod, "_DEFAULT_ENV_FILE", empty_env)
+
+    # 1. rule_baseline also forwards attempt=1 on tool_start & tool_result
+    client = TestClient(app)
+    r_rb = client.post(
+        "/chat",
+        json={
+            "question": "2026年3月按支付月归属的净销售额是多少？",
+            "snapshot_ref": "bug_lock_145",
+            "scope_ref": "scope-all",
+            "execution_mode": "rule_baseline",
+        },
+    )
+    assert r_rb.status_code == 200
+    rb_frames = _parse_sse_stream(r_rb.text)
+    rb_starts = [p for n, p in rb_frames if n == "tool_start"]
+    rb_results = [p for n, p in rb_frames if n == "tool_result"]
+    assert rb_starts and all(p.get("attempt") == 1 for p in rb_starts)
+    assert rb_results and all(p.get("attempt") == 1 for p in rb_results)
+
+    # 2. live_model multi-attempt retry (attempt=1 timeout -> attempt=2 ok)
+    monkeypatch.setenv("LLM_API_KEY", "sk-unit-test-retry-000000")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-chat")
+
+    def _make_fake_runner(first_status: str, first_code: str):
+        class _FakeRetryRunner:
+            def run(self, plan: Any, *, event_callback: Any = None) -> InternalRunResult:
+                ev = {
+                    "evidence_id": "ev01",
+                    "metric": "cohort_net_sales@1",
+                    "metric_version": "1",
+                    "from": "2026-03-01",
+                    "to": "2026-04-01",
+                    "timezone": "Asia/Shanghai",
+                    "coverage": "complete",
+                    "truncated": False,
+                    "row_count": 1,
+                    "currency": "CNY",
+                    "scope_ref": plan.scope_ref,
+                    "snapshot_sha256": "a" * 64,
+                    "query_fingerprint": "b" * 64,
+                    "values": {"paid_cents": 16000, "refund_cents": 1500, "net_cents": 14500},
+                }
+                att1_res = ToolInvocationResult(
+                    tool="query_metric",
+                    tool_version="1",
+                    status=first_status,
+                    executed=True,
+                    elapsed_ms=10,
+                    sanitized_args={"metric": "cohort_net_sales@1"},
+                    error={"code": first_code, "message": "Query interrupted", "retryable": True},
+                )
+                att2_res = ToolInvocationResult(
+                    tool="query_metric",
+                    tool_version="1",
+                    status="ok",
+                    executed=True,
+                    elapsed_ms=4,
+                    sanitized_args={"metric": "cohort_net_sales@1"},
+                    evidence=[ev],
+                )
+                if event_callback is not None:
+                    event_callback(
+                        "tool_start",
+                        {
+                            "step_id": "st01",
+                            "tool_call_id": "tc01",
+                            "attempt": 1,
+                            "tool_name": "query_metric",
+                            "args": {"metric": "cohort_net_sales@1"},
+                        },
+                    )
+                    event_callback(
+                        "tool_result",
+                        {
+                            "step_id": "st01",
+                            "tool_call_id": "tc01",
+                            "attempt": 1,
+                            "tool_name": "query_metric",
+                            "status": first_status,
+                            "code": first_code,
+                            "executed": True,
+                            "elapsed_ms": 10,
+                            "evidence_ids": [],
+                            "evidence": [],
+                            "summary": "查询超时中断，准备重试。",
+                            "error": att1_res.error,
+                        },
+                    )
+                    event_callback(
+                        "tool_start",
+                        {
+                            "step_id": "st01",
+                            "tool_call_id": "tc01",
+                            "attempt": 2,
+                            "tool_name": "query_metric",
+                            "args": {"metric": "cohort_net_sales@1"},
+                        },
+                    )
+                    event_callback(
+                        "tool_result",
+                        {
+                            "step_id": "st01",
+                            "tool_call_id": "tc01",
+                            "attempt": 2,
+                            "tool_name": "query_metric",
+                            "status": "ok",
+                            "code": None,
+                            "executed": True,
+                            "elapsed_ms": 4,
+                            "evidence_ids": ["ev01"],
+                            "evidence": [ev],
+                            "summary": "重试成功：145.00 CNY",
+                            "error": None,
+                        },
+                    )
+                return InternalRunResult(
+                    request_id=plan.request_id,
+                    snapshot_id="snap-bug-lock-145-v1",
+                    snapshot_sha256="a" * 64,
+                    as_of=plan.as_of or "2026-04-01T00:00:00+08:00",
+                    scope_ref=plan.scope_ref,
+                    policy_ref=plan.policy_ref,
+                    execution_status="completed",
+                    answer_outcome="answered",
+                    reason_code="ok",
+                    summary="重试后得到净销售额 145.00 CNY。",
+                    claims=[
+                        {
+                            "kind": "observed",
+                            "evidence_id": "ev01",
+                            "value_key": "net_cents",
+                            "value": 14500,
+                            "currency": "CNY",
+                        }
+                    ],
+                    limitations=[],
+                    clarification=None,
+                    steps=[
+                        StepRecord(
+                            step_id="st01",
+                            tool_call_id="tc01",
+                            tool_name="query_metric",
+                            requested_args={"metric": "cohort_net_sales@1"},
+                            attempts=[
+                                ToolAttemptRecord(attempt=1, result=att1_res),
+                                ToolAttemptRecord(attempt=2, result=att2_res),
+                            ],
+                        )
+                    ],
+                    budget_usage={},
+                )
+
+        return _FakeRetryRunner()
+
+    for first_status, first_code in (
+        ("timeout", "timeout"),
+        ("cancelled", "query_cancelled"),
+        ("error", "query_interrupted"),
+    ):
+        monkeypatch.setattr(
+            api_mod,
+            "_create_live_runner",
+            lambda _cfg, s=first_status, c=first_code: _make_fake_runner(s, c),
+        )
+        resp = client.post(
+            "/chat",
+            json={
+                "question": "2026年3月按支付月归属的净销售额是多少？",
+                "snapshot_ref": "bug_lock_145",
+                "scope_ref": "scope-all",
+                "execution_mode": "live_model",
+            },
+        )
+        assert resp.status_code == 200
+        frames = _parse_sse_stream(resp.text)
+        t_starts = [p for n, p in frames if n == "tool_start"]
+        t_results = [p for n, p in frames if n == "tool_result"]
+        assert [p.get("attempt") for p in t_starts] == [1, 2]
+        assert [p.get("attempt") for p in t_results] == [1, 2]
+        assert t_results[1]["status"] == "ok"
+        sec_frames = [p["checks"] for n, p in frames if n == "security"]
+        # Both intermediate and final security checks must reflect interruption
+        assert any(c["progress_interrupt_guard"]["status"] == "blocked" for c in sec_frames)
+        assert sec_frames[-1]["progress_interrupt_guard"]["status"] == "blocked"
+
+
+def test_web_ui_supports_multi_attempt_tool_cards_without_overwrite() -> None:
+    client = TestClient(app)
+    html = client.get("/").text
+    assert "payload.attempt" in html
+    assert "data-attempt" in html
+    assert "st-query_cancelled" in html
+    assert "innerHTML" not in html
+
 
 

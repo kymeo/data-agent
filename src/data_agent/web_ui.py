@@ -725,7 +725,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
   }
 
   .tool-card.st-denied { border-color: var(--warn-border); background: #fffdf5; }
-  .tool-card.st-error, .tool-card.st-timeout { border-color: var(--err-border); background: #fff8f8; }
+  .tool-card.st-error, .tool-card.st-timeout, .tool-card.st-query_cancelled, .tool-card.st-cancelled { border-color: var(--err-border); background: #fff8f8; }
 
   .tool-head {
     display: flex;
@@ -777,7 +777,7 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
   .tool-status.ts-ok { background: var(--ok-soft); color: var(--ok); }
   .tool-status.ts-denied { background: var(--warn-soft); color: var(--warn); }
   .tool-status.ts-invalid_args { background: var(--warn-soft); color: var(--warn); }
-  .tool-status.ts-timeout, .tool-status.ts-error { background: var(--err-soft); color: var(--err); }
+  .tool-status.ts-timeout, .tool-status.ts-query_cancelled, .tool-status.ts-cancelled, .tool-status.ts-error { background: var(--err-soft); color: var(--err); }
 
   .elapsed-chip {
     font-family: var(--font-mono);
@@ -1644,6 +1644,11 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
     tl.appendChild(item);
   }
 
+  function normalizeAttempt(payload) {
+    var attempt = Number(payload && payload.attempt !== undefined ? payload.attempt : 1);
+    return Number.isFinite(attempt) && attempt >= 1 ? Math.floor(attempt) : 1;
+  }
+
   function appendToolStart(payload) {
     var tl = byId("timeline-container");
     if (tl.firstChild && tl.firstChild.className === "empty-state") {
@@ -1652,10 +1657,16 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
     state.stepCount += 1;
     byId("timeline-count").textContent = String(state.stepCount) + " 步";
 
+    var attempt = normalizeAttempt(payload);
     var card = el("div", "tool-card");
+    card.setAttribute("data-attempt", String(attempt));
     var head = el("div", "tool-head");
     var left = el("div", "tool-name-wrap");
-    left.appendChild(el("span", "step-pill", payload.step_id || ("st" + state.stepCount)));
+    var stepLabel = String(payload.step_id || ("st" + state.stepCount));
+    if (attempt > 1) {
+      stepLabel += " · #" + String(attempt);
+    }
+    left.appendChild(el("span", "step-pill", stepLabel));
     left.appendChild(el("span", "tool-name", payload.tool_name || "tool"));
     head.appendChild(left);
 
@@ -1685,15 +1696,16 @@ _WEB_UI_HTML = r"""<!DOCTYPE html>
     card.appendChild(evRow);
     tl.appendChild(card);
 
-    var key = String(payload.step_id || "") + "::" + String(payload.tool_name || "");
+    var key = String(payload.step_id || "") + "::" + String(payload.tool_name || "") + "::" + String(attempt);
     state.stepCards[key] = { card: card, stBadge: stBadge, elapsedEl: elapsedEl, summaryEl: summaryEl, evRow: evRow };
   }
 
   function updateToolResult(payload) {
-    var key = String(payload.step_id || "") + "::" + String(payload.tool_name || "");
+    var attempt = normalizeAttempt(payload);
+    var key = String(payload.step_id || "") + "::" + String(payload.tool_name || "") + "::" + String(attempt);
     var ref = state.stepCards[key];
     if (!ref) {
-      appendToolStart({ step_id: payload.step_id, tool_name: payload.tool_name, args: {} });
+      appendToolStart({ step_id: payload.step_id, tool_name: payload.tool_name, attempt: attempt, args: {} });
       ref = state.stepCards[key];
     }
     var st = String(payload.status || "ok");

@@ -599,8 +599,16 @@ def web_ui_index() -> HTMLResponse:
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "version": __version__, "mode": "offline"}
+def health() -> dict[str, Any]:
+    cfg = _get_safe_config_status()
+    live_configured = bool(cfg["live_model_configured"])
+    return {
+        "status": "ok",
+        "version": __version__,
+        "mode": "live" if live_configured else "offline",
+        "live_model_configured": live_configured,
+        "default_execution_mode": str(cfg["default_execution_mode"]),
+    }
 
 
 @app.get("/metrics")
@@ -810,23 +818,33 @@ async def chat_sse(chat_req: ChatRequest, request: Request) -> StreamingResponse
             for att in step.attempts:
                 physical_attempts += 1
                 res = att.result
-                mapped_status = _map_tool_status(res.status)
+                raw_status = str(res.status or "error")
+                mapped_status = _map_tool_status(
+                    "query_cancelled" if raw_status == "cancelled" else raw_status
+                )
+                err_code = str((res.error or {}).get("code") or "")
                 executed_flag = False if mapped_status in ("denied", "invalid_args") else (True if mapped_status == "ok" else bool(res.executed))
                 if executed_flag:
                     executed_attempts += 1
                 if mapped_status == "denied":
                     denied_any = True
-                if mapped_status in ("timeout", "query_cancelled"):
+                if (
+                    raw_status in ("timeout", "query_cancelled", "cancelled")
+                    or mapped_status in ("timeout", "query_cancelled")
+                    or err_code == "query_interrupted"
+                ):
                     interrupted_any = True
 
                 clean_args, args_redacted = _sanitize_value(dict(res.sanitized_args))
                 privacy_redacted = privacy_redacted or args_redacted
+                attempt_num = max(int(att.attempt), 1)
 
                 yield _format_sse(
                     "tool_start",
                     {
                         "step_id": step.step_id,
                         "tool_name": res.tool or step.tool_name,
+                        "attempt": attempt_num,
                         "args": clean_args,
                     },
                 )
@@ -858,6 +876,7 @@ async def chat_sse(chat_req: ChatRequest, request: Request) -> StreamingResponse
                     {
                         "step_id": step.step_id,
                         "tool_name": res.tool or step.tool_name,
+                        "attempt": attempt_num,
                         "status": mapped_status,
                         "executed": executed_flag,
                         "elapsed_ms": max(int(res.elapsed_ms), 0),
@@ -1035,20 +1054,32 @@ async def _stream_live_model(
         elif ev_type == "tool_start":
             clean_args, args_redacted = _sanitize_value(dict(payload.get("args") or {}))
             privacy_redacted = privacy_redacted or args_redacted
+            attempt_num = max(int(payload.get("attempt") or 1), 1)
             yield _format_sse(
                 "tool_start",
                 {
                     "step_id": str(payload.get("step_id") or ""),
                     "tool_name": str(payload.get("tool_name") or ""),
+                    "attempt": attempt_num,
                     "args": clean_args,
                 },
             )
         elif ev_type == "tool_result":
-            mapped_status = _map_tool_status(str(payload.get("status") or "error"))
+            raw_status = str(payload.get("status") or "error")
+            mapped_status = _map_tool_status(
+                "query_cancelled" if raw_status == "cancelled" else raw_status
+            )
+            err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+            err_code = str(payload.get("code") or err_obj.get("code") or "")
             if mapped_status == "denied":
                 denied_any = True
-            if mapped_status in ("timeout", "query_cancelled"):
+            if (
+                raw_status in ("timeout", "query_cancelled", "cancelled")
+                or mapped_status in ("timeout", "query_cancelled")
+                or err_code == "query_interrupted"
+            ):
                 interrupted_any = True
+            attempt_num = max(int(payload.get("attempt") or 1), 1)
             step_ev_map: dict[str, dict[str, Any]] = {}
             step_ev_ids: list[str] = []
             for raw_ev in payload.get("evidence") or []:
@@ -1069,6 +1100,7 @@ async def _stream_live_model(
                 {
                     "step_id": str(payload.get("step_id") or ""),
                     "tool_name": str(payload.get("tool_name") or ""),
+                    "attempt": attempt_num,
                     "status": mapped_status,
                     "executed": bool(payload.get("executed", False)),
                     "elapsed_ms": max(int(payload.get("elapsed_ms") or 0), 0),
@@ -1108,6 +1140,12 @@ async def _stream_live_model(
                 exec_tools += 1
             if att.result.status == "denied":
                 denied_any = True
+            att_err_code = str((att.result.error or {}).get("code") or "")
+            if (
+                att.result.status in ("timeout", "query_cancelled", "cancelled")
+                or att_err_code == "query_interrupted"
+            ):
+                interrupted_any = True
             for raw_ev in att.result.evidence:
                 proj = _project_evidence_item(
                     raw_ev,

@@ -1034,6 +1034,8 @@ class GovernedToolbox:
 
         try:
             _check_interval_span(current_interval, self.scope.max_span_months)
+            if previous_interval is not None:
+                _check_interval_span(previous_interval, self.scope.max_span_months)
             effective_timeout = timeout_ms or self.budget.policy.query_timeout_ms
             max_groups = min(self.scope.max_groups, self.budget.policy.max_groups)
             cur_comp, _ = self._get_completeness(
@@ -1056,7 +1058,6 @@ class GovernedToolbox:
             prev_comp = None
             prev_trunc = False
             if previous_interval is not None:
-                _check_interval_span(previous_interval, self.scope.max_span_months)
                 prev_comp, _ = self._get_completeness(
                     previous_interval,
                     timeout_ms=effective_timeout,
@@ -1074,6 +1075,16 @@ class GovernedToolbox:
                     timeout_ms=effective_timeout,
                     cancel_event=cancel_event,
                 )
+        except ValueError as exc:
+            return ToolInvocationResult(
+                tool="inspect_refund_composition",
+                tool_version=TOOL_VERSION,
+                status="invalid_args",
+                executed=False,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                sanitized_args=sanitized_args,
+                error={"code": "invalid_interval", "message": str(exc), "retryable": True},
+            )
         except QueryInterruptedError as exc:
             return ToolInvocationResult(
                 tool="inspect_refund_composition",
@@ -1084,15 +1095,15 @@ class GovernedToolbox:
                 sanitized_args=sanitized_args,
                 error={"code": exc.code, "message": str(exc), "retryable": True},
             )
-        except (ValueError, QueryExecutionError) as exc:
+        except QueryExecutionError as exc:
             return ToolInvocationResult(
                 tool="inspect_refund_composition",
                 tool_version=TOOL_VERSION,
-                status="invalid_args" if isinstance(exc, ValueError) else "error",
-                executed=not isinstance(exc, ValueError),
+                status="error",
+                executed=True,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
                 sanitized_args=sanitized_args,
-                error={"code": "query_error", "message": str(exc), "retryable": False},
+                error={"code": exc.code, "message": str(exc), "retryable": exc.retryable},
             )
 
         prev_map = {(i["reason"], i["channel"]): i["refund_cents"] for i in prev_items}
@@ -1202,6 +1213,9 @@ class GovernedToolbox:
         sanitized_args["metric"] = definition.metric_id
 
         try:
+            _check_interval_span(current_interval, self.scope.max_span_months)
+            if previous_interval is not None:
+                _check_interval_span(previous_interval, self.scope.max_span_months)
             effective_timeout = timeout_ms or self.budget.policy.query_timeout_ms
             max_groups = min(self.scope.max_groups, self.budget.policy.max_groups)
             cur_comp, _ = self._get_completeness(
@@ -1284,6 +1298,16 @@ class GovernedToolbox:
                     "total_delta_net_cents": tot_d_net,
                     "sum_group_delta_net_cents": sum_d_net,
                 }
+        except ValueError as exc:
+            return ToolInvocationResult(
+                tool="reconcile_totals",
+                tool_version=TOOL_VERSION,
+                status="invalid_args",
+                executed=False,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                sanitized_args=sanitized_args,
+                error={"code": "invalid_interval", "message": str(exc), "retryable": True},
+            )
         except QueryInterruptedError as exc:
             return ToolInvocationResult(
                 tool="reconcile_totals",

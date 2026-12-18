@@ -337,3 +337,70 @@ def test_completeness_cache_never_caches_interrupted_or_error_results(
     r_comp_feb = tb.check_data_completeness(feb)
     assert r_comp_feb.status == "ok"
     assert call_count == 4
+
+
+def test_reconcile_totals_and_refund_composition_reject_oversized_interval_before_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = build_snapshot("demo_refund_driven", tmp_path / "span_guard.sqlite")
+    engine = ReadOnlySQLiteEngine(snap.path)
+    mar = HalfOpenInterval.from_year_month("2026-03")
+    # scope-all has max_span_months=12 (max 372 days); 2025-01-01..2026-04-01 spans 455 days
+    oversized = HalfOpenInterval(
+        start="2025-01-01T00:00:00+08:00",  # type: ignore[arg-type]
+        end="2026-04-01T00:00:00+08:00",  # type: ignore[arg-type]
+    )
+
+    db_calls: list[str] = []
+
+    def _forbid_db(name: str):
+        def _inner(*args, **kwargs):
+            db_calls.append(name)
+            raise AssertionError(f"DB method {name} must not be invoked on invalid interval")
+
+        return _inner
+
+    monkeypatch.setattr(engine, "check_data_completeness", _forbid_db("check_data_completeness"))
+    monkeypatch.setattr(engine, "query_period_totals", _forbid_db("query_period_totals"))
+    monkeypatch.setattr(engine, "query_dimension_breakdown", _forbid_db("query_dimension_breakdown"))
+    monkeypatch.setattr(engine, "query_refund_composition", _forbid_db("query_refund_composition"))
+
+    tracker = BudgetTracker(BudgetPolicy(max_tool_calls=10))
+    tb = GovernedToolbox(engine, resolve_trusted_scope("scope-all"), tracker)
+
+    # 1. reconcile_totals rejects oversized current_interval before any DB call and consumes only 1 attempt
+    r_rec_cur = tb.reconcile_totals("cohort_net_sales@1", "channel", oversized)
+    assert r_rec_cur.status == "invalid_args"
+    assert r_rec_cur.executed is False
+    assert (r_rec_cur.error or {}).get("code") == "invalid_interval"
+    assert (r_rec_cur.error or {}).get("retryable") is True
+    assert db_calls == []
+    assert tracker.physical_tool_attempts == 1
+
+    # 2. reconcile_totals rejects oversized previous_interval before any DB call and consumes only 1 attempt
+    r_rec_prev = tb.reconcile_totals("cohort_net_sales@1", "channel", mar, previous_interval=oversized)
+    assert r_rec_prev.status == "invalid_args"
+    assert r_rec_prev.executed is False
+    assert (r_rec_prev.error or {}).get("code") == "invalid_interval"
+    assert (r_rec_prev.error or {}).get("retryable") is True
+    assert db_calls == []
+    assert tracker.physical_tool_attempts == 2
+
+    # 3. inspect_refund_composition rejects oversized current_interval with unified invalid_interval error shape
+    r_ref_cur = tb.inspect_refund_composition("cohort_net_sales@1", oversized)
+    assert r_ref_cur.status == "invalid_args"
+    assert r_ref_cur.executed is False
+    assert (r_ref_cur.error or {}).get("code") == "invalid_interval"
+    assert (r_ref_cur.error or {}).get("retryable") is True
+    assert db_calls == []
+    assert tracker.physical_tool_attempts == 3
+
+    # 4. inspect_refund_composition rejects oversized previous_interval BEFORE querying current_interval
+    r_ref_prev = tb.inspect_refund_composition("cohort_net_sales@1", mar, previous_interval=oversized)
+    assert r_ref_prev.status == "invalid_args"
+    assert r_ref_prev.executed is False
+    assert (r_ref_prev.error or {}).get("code") == "invalid_interval"
+    assert (r_ref_prev.error or {}).get("retryable") is True
+    assert db_calls == []
+    assert tracker.physical_tool_attempts == 4
+

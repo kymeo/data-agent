@@ -10,6 +10,7 @@ import sys
 from fastapi.testclient import TestClient
 import pytest
 
+import data_agent.api as api_mod
 from data_agent.api import app
 from data_agent.bundle_exporter import export_contract_v1_bundle, validate_bundle_dir
 from data_agent.canonical import canonical_json_str, canonical_sha256, strict_json_loads
@@ -267,11 +268,29 @@ def test_request_schema_rejects_eval_private_fields(tmp_path: Path) -> None:
         export_contract_v1_bundle(request_obj=req, out_dir=tmp_path / "bad_req", contracts_dir=CONTRACTS_DIR)
 
 
-def test_fastapi_readonly_endpoints() -> None:
+def test_fastapi_readonly_endpoints(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for key in (
+        "LLM_API_KEY",
+        "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "LLM_BASE_URL",
+        "OPENAI_BASE_URL",
+        "LLM_MODEL",
+        "OPENAI_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("# empty\nLLM_API_KEY=\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(api_mod, "_DEFAULT_ENV_FILE", empty_env)
+
     client = TestClient(app)
     r_health = client.get("/health")
     assert r_health.status_code == 200
-    assert r_health.json()["mode"] == "offline"
+    health_body = r_health.json()
+    assert health_body["mode"] == "offline"
+    assert health_body["live_model_configured"] is False
+    assert health_body["default_execution_mode"] == "rule_baseline"
 
     r_metrics = client.get("/metrics")
     assert r_metrics.status_code == 200
