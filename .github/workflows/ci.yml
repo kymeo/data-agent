@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies (Python ${{ matrix.python-version }})
+        run: uv sync --python ${{ matrix.python-version }} --frozen
+
+      - name: Run full pytest suite
+        run: uv run pytest -ra
+
+      - name: Repository hygiene and frozen contracts check
+        run: |
+          git diff --exit-code -- contracts/
+          uv run python - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          root = Path(".")
+          files = subprocess.check_output(
+              ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+              text=True,
+          ).splitlines()
+
+          abs_markers = (
+              chr(47) + "Users" + chr(47),
+              chr(47) + "home" + chr(47),
+              "C:" + chr(92),
+              "c:" + chr(92),
+          )
+          win_drive = re.compile(
+              r"(?<![A-Za-z0-9_])[A-Za-z]:" + chr(92) + chr(92) + r"(?![nrtbfv0'\"])"
+          )
+
+          errors: list[str] = []
+          for rel in files:
+              p = root / rel
+              if not p.is_file():
+                  continue
+              raw = p.read_bytes()
+              if b"\x00" in raw:
+                  continue
+              if raw.startswith(b"\xef\xbb\xbf"):
+                  errors.append(f"UTF-8 BOM detected: {rel}")
+              if b"\r" in raw:
+                  errors.append(f"CR/CRLF line ending detected: {rel}")
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  errors.append(f"Non-UTF-8 file detected: {rel}")
+                  continue
+              for marker in abs_markers:
+                  if marker in text:
+                      errors.append(f"Local absolute path marker detected: {rel}")
+              if win_drive.search(text):
+                  errors.append(f"Windows drive-letter path detected: {rel}")
+
+          contracts_diff = subprocess.check_output(
+              ["git", "status", "--porcelain", "--", "contracts/"],
+              text=True,
+          ).strip()
+          if contracts_diff:
+              errors.append(f"Frozen contracts/ modified during CI:\n{contracts_diff}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"Hygiene OK ({len(files)} files checked, contracts/ clean).")
+          PY
