@@ -20,6 +20,8 @@ from urllib.parse import urlparse
 DEFAULT_LLM_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_LLM_MODEL = "deepseek-chat"
 DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
+DEFAULT_LLM_MAX_RETRIES = 2
+MAX_LLM_RETRIES = 5
 
 API_KEY_ENV_PRIORITY: tuple[str, ...] = (
     "LLM_API_KEY",
@@ -217,6 +219,30 @@ def _parse_positive_float(env: Mapping[str, str], key: str, default: float) -> f
     return val
 
 
+def _parse_int_in_range(
+    env: Mapping[str, str],
+    key: str,
+    default: int,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int:
+    raw = env.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        raise ValueError(
+            f"Environment variable {key} must be an integer between {min_value} and {max_value}."
+        ) from None
+    if val < min_value or val > max_value:
+        raise ValueError(
+            f"Environment variable {key} must be between {min_value} and {max_value}."
+        )
+    return val
+
+
 @dataclass(frozen=True)
 class LLMConfig:
     """Resolved OpenAI-compatible LLM configuration with secret-safe representation."""
@@ -229,6 +255,7 @@ class LLMConfig:
     output_cents_per_1m: int | None = None
     timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
     thinking: str | None = None
+    max_retries: int = 0
 
     @property
     def base_url_host(self) -> str:
@@ -242,6 +269,7 @@ class LLMConfig:
             "model": self.model,
             "base_url_host": self.base_url_host,
             "timeout_seconds": self.timeout_seconds,
+            "max_retries": self.max_retries,
         }
 
     def thinking_extra_body(self) -> dict[str, Any] | None:
@@ -254,7 +282,7 @@ class LLMConfig:
         return (
             f"LLMConfig(provider={self.provider!r}, model={self.model!r}, "
             f"base_url_host={self.base_url_host!r}, timeout_seconds={self.timeout_seconds!r}, "
-            "credentials_configured=True)"
+            f"max_retries={self.max_retries!r}, credentials_configured=True)"
         )
 
     def __str__(self) -> str:
@@ -293,6 +321,13 @@ def load_llm_config(
     input_rate = _parse_optional_nonneg_int(merged, "LLM_INPUT_CENTS_PER_1M")
     output_rate = _parse_optional_nonneg_int(merged, "LLM_OUTPUT_CENTS_PER_1M")
     timeout_s = _parse_positive_float(merged, "LLM_TIMEOUT_SECONDS", DEFAULT_LLM_TIMEOUT_SECONDS)
+    max_retries = _parse_int_in_range(
+        merged,
+        "LLM_MAX_RETRIES",
+        DEFAULT_LLM_MAX_RETRIES,
+        min_value=0,
+        max_value=MAX_LLM_RETRIES,
+    )
     raw_thinking = _first_non_empty(merged, ("LLM_THINKING",))
     thinking: str | None = None
     if raw_thinking is not None:
@@ -309,6 +344,7 @@ def load_llm_config(
         output_cents_per_1m=output_rate,
         timeout_seconds=timeout_s,
         thinking=thinking,
+        max_retries=max_retries,
     )
 
 
@@ -324,9 +360,20 @@ def get_safe_llm_status(
     base_url = _first_non_empty(merged, BASE_URL_ENV_PRIORITY) or DEFAULT_LLM_BASE_URL
     model = _first_non_empty(merged, MODEL_ENV_PRIORITY) or DEFAULT_LLM_MODEL
     provider = _infer_provider(base_url) if configured else None
+    try:
+        max_retries = _parse_int_in_range(
+            merged,
+            "LLM_MAX_RETRIES",
+            DEFAULT_LLM_MAX_RETRIES,
+            min_value=0,
+            max_value=MAX_LLM_RETRIES,
+        )
+    except ValueError:
+        max_retries = DEFAULT_LLM_MAX_RETRIES
     return {
         "live_model_configured": configured,
         "provider": provider,
         "model": model,
         "base_url_host": _extract_safe_host(base_url),
+        "max_retries": max_retries,
     }

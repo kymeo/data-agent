@@ -467,7 +467,7 @@ def test_live_model_multistep_loop_145_emits_valid_contract_v1_bundle_and_ingest
     assert started["model"] == "deepseek-chat"
     assert isinstance(started["prompt_fingerprint"], str) and len(started["prompt_fingerprint"]) == 64
 
-    # Inspect causal event sequence: run.started -> m01 -> st01 -> m02 -> st02 -> m03 -> run.finished
+    # Inspect causal event sequence: run.started -> m01 -> st01 -> m02 -> st02 -> m03 -> ext.guardrail_audit -> run.finished
     types = [e["type"] for e in exported.events]
     assert types == [
         "run.started",
@@ -481,8 +481,17 @@ def test_live_model_multistep_loop_145_emits_valid_contract_v1_bundle_and_ingest
         "tool.completed",
         "model.started",
         "model.completed",
+        "ext.guardrail_audit",
         "run.finished",
     ]
+    audit_ev = exported.events[-2]
+    assert audit_ev["span_kind"] == "run"
+    assert audit_ev["span_id"] == exported.events[0]["span_id"]
+    assert audit_ev["parent_span_id"] is None
+    assert audit_ev["payload"]["skippable"] is True
+    assert audit_ev["payload"]["audit_version"] == 1
+    assert audit_ev["payload"]["interventions"]["claims_backfilled_count"] == 2
+    assert len(audit_ev["payload"]["raw_proposal"]["claims"]) == 1
     # Verify decision_event_id and observation_event_ids causal links
     m1_done_id = exported.events[2]["event_id"]
     t1_done_id = exported.events[4]["event_id"]
@@ -1678,4 +1687,900 @@ def test_live_model_denied_tool_stops_before_extra_budget_spend(tmp_path: Path) 
     assert res.claims == []
     assert res.steps[0].final_result.status == "denied"
     assert res.budget_usage["tool_calls"] == 2
+
+
+def _make_httpx_status_error(exc_cls: type[Any], status_code: int, message: str = "upstream error") -> Any:
+    import httpx
+
+    req = httpx.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+    resp = httpx.Response(status_code=status_code, request=req, json={"error": {"message": message}})
+    return exc_cls(message, response=resp, body={"error": {"message": message}})
+
+
+def test_env_config_llm_max_retries_validation_and_safe_status(tmp_path: Path) -> None:
+    # Dataclass default MUST remain 0 so direct-constructed unit test configs stay single-shot deterministic
+    direct = LLMConfig(api_key="sk-testunit0123456789abcdef0123456789")
+    assert direct.max_retries == 0
+
+    # load_llm_config defaults to 2
+    cfg_default = load_llm_config(
+        load_dotenv=False,
+        environ={"LLM_API_KEY": "sk-testunit0123456789abcdef0123456789"},
+    )
+    assert cfg_default.max_retries == 2
+    assert cfg_default.to_safe_dict()["max_retries"] == 2
+
+    # Explicit bounds 0..5 accepted
+    for valid_val in ("0", "3", "5"):
+        cfg_v = load_llm_config(
+            load_dotenv=False,
+            environ={"LLM_API_KEY": "sk-testunit0123456789abcdef0123456789", "LLM_MAX_RETRIES": valid_val},
+        )
+        assert cfg_v.max_retries == int(valid_val)
+
+    # Out-of-range or non-integer rejected
+    for invalid_val in ("-1", "6", "abc", "1.5"):
+        with pytest.raises(ValueError):
+            load_llm_config(
+                load_dotenv=False,
+                environ={"LLM_API_KEY": "sk-testunit0123456789abcdef0123456789", "LLM_MAX_RETRIES": invalid_val},
+            )
+
+    # Safe status exposes max_retries without leaking secrets
+    status = get_safe_llm_status(
+        load_dotenv=False,
+        environ={"LLM_API_KEY": "sk-testunit0123456789abcdef0123456789", "LLM_MAX_RETRIES": "4"},
+    )
+    assert status["max_retries"] == 4
+    assert_no_sensitive_leaks(status, artifact_name="safe_status_retries")
+
+    # .env.example documents LLM_MAX_RETRIES=2
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "LLM_MAX_RETRIES=2" in env_example
+
+
+def test_live_model_transient_retry_consumes_budget_and_emits_distinct_spans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
+
+    import data_agent.bare_sql_agent as bare_mod
+    import data_agent.llm_agent as llm_mod
+
+    # Verify both runners keep OpenAI SDK max_retries=0 when constructing SDK client
+    seen_sdk_kwargs: list[dict[str, Any]] = []
+
+    def _capture_openai(**kwargs: Any) -> Any:
+        seen_sdk_kwargs.append(kwargs)
+        return _FakeOpenAIClient([])
+
+    monkeypatch.setattr(llm_mod, "OpenAI", _capture_openai)
+    monkeypatch.setattr(bare_mod, "OpenAI", _capture_openai)
+    cfg_retry = LLMConfig(
+        api_key="sk-testunit0123456789abcdef0123456789",
+        base_url="https://api.deepseek.com/v1",
+        model="deepseek-chat",
+        provider="deepseek",
+        input_cents_per_1m=200,
+        output_cents_per_1m=800,
+        timeout_seconds=15.0,
+        max_retries=2,
+    )
+    LiveModelAnalyticsRunner(config=cfg_retry)._resolve_config_and_client()
+    bare_mod.BareTextToSQLRunner(config=cfg_retry)._resolve_config_and_client()
+    assert len(seen_sdk_kwargs) == 2
+    assert all(k["max_retries"] == 0 for k in seen_sdk_kwargs)
+
+    # Transient APITimeoutError + 503 APIStatusError -> recovers on attempt 3 with distinct span_ids
+    snap = build_snapshot("bug_lock_145", tmp_path / "snap_retry_up.sqlite")
+    req_obj = httpx.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+    retry_client = _FakeOpenAIClient(
+        [
+            APITimeoutError(request=req_obj),
+            _make_httpx_status_error(APIStatusError, 503, "Service temporarily unavailable"),
+            _make_tool_call_response(
+                response_id="chatcmpl-tr-1",
+                tool_calls=[
+                    ("c1", "query_metric", {"metric": "cohort_net_sales@1", "from": "2026-03-01", "to": "2026-04-01"})
+                ],
+                prompt_tokens=1000,
+                completion_tokens=100,
+            ),
+            _make_httpx_status_error(RateLimitError, 429, "Rate limit exceeded"),
+            APIConnectionError(request=req_obj),
+            _make_final_response(
+                response_id="chatcmpl-tr-2",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "2026-03 cohort_net_sales@1 is 14500 cents.",
+                    "claims": [
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "net_cents", "value": 14500, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "paid_cents", "value": 16000, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "refund_cents", "value": 1500, "currency": "CNY"},
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+                prompt_tokens=2000,
+                completion_tokens=200,
+            ),
+        ]
+    )
+    req = {
+        "schema_version": "1.0",
+        "request_id": "req-live-upstream-retry",
+        "run_id": "run-live-upstream-retry-01",
+        "session_id": None,
+        "parent_run_id": None,
+        "parent_relation": None,
+        "question": "2026-03 cohort_net_sales@1 是多少？",
+        "snapshot_ref": "bug_lock_145",
+        "as_of": "2026-04-01T00:00:00Z",
+        "business_date": "2026-03-31",
+        "timezone": "Asia/Shanghai",
+        "scope_ref": "scope-all",
+        "policy_ref": "policy-v1",
+        "execution_mode": "live_model",
+        "budget": {
+            "max_tool_attempts": 8,
+            "max_model_attempts": 8,
+            "query_timeout_ms": 2000,
+            "run_timeout_ms": 30000,
+            "max_rows": 200,
+            "max_cost_cents": 100,
+        },
+        "resume": False,
+    }
+    out_dir = tmp_path / "bundle_upstream_retry"
+    exported = export_contract_v1_bundle(
+        request_obj=req,
+        out_dir=out_dir,
+        db_path=snap.path,
+        contracts_dir=CONTRACTS_DIR,
+        llm_config=cfg_retry,
+        llm_client=retry_client,
+    )
+    assert validate_bundle_dir(out_dir, contracts_dir=CONTRACTS_DIR)["valid"] is True
+    ledger = EvalLedger(tmp_path / "ledger_up_retry.sqlite")
+    ingest = ingest_bundle(ledger, out_dir, experiment_id="exp-up-retry")
+    assert ingest.ingest_status == IngestStatus.SCOREABLE, [d.message for d in ingest.diagnostics]
+    assert exported.result["execution_status"] == "completed"
+    assert exported.result["answer_outcome"] == "answered"
+    assert exported.result["budget_usage"]["physical_model_attempts"] == 6
+
+    m_starts = [e for e in exported.events if e["type"] == "model.started"]
+    m_dones = [e for e in exported.events if e["type"] == "model.completed"]
+    assert len(m_starts) == 6
+    assert len(m_dones) == 6
+    assert len({e["span_id"] for e in m_starts}) == 6
+    assert [(e["payload"]["step_id"], e["payload"]["attempt"]) for e in m_starts] == [
+        ("m01", 1),
+        ("m01", 2),
+        ("m01", 3),
+        ("m02", 1),
+        ("m02", 2),
+        ("m02", 3),
+    ]
+    assert [e["payload"]["status"] for e in m_dones] == ["timeout", "error", "ok", "error", "error", "ok"]
+    t_start = next(e for e in exported.events if e["type"] == "tool.started")
+    assert t_start["payload"]["decision_event_id"] == m_dones[2]["event_id"]
+
+    # Budget cap stops retries cleanly without exceeding max_model_calls
+    tight_client = _FakeOpenAIClient(
+        [
+            TimeoutError("timeout 1"),
+            TimeoutError("timeout 2"),
+            AssertionError("Must not exceed max_model_calls=2"),
+        ]
+    )
+    cfg_retry3 = LLMConfig(
+        api_key="sk-testunit0123456789abcdef0123456789",
+        timeout_seconds=5.0,
+        max_retries=3,
+    )
+    res_tight = LiveModelAnalyticsRunner(config=cfg_retry3, client=tight_client, retry_backoff_seconds=0.0).run(
+        RunPlanInput(
+            request_id="req-retry-budget-cap",
+            question="2026-03 cohort_net_sales@1",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+            budget_override=BudgetPolicy(max_model_calls=2, max_tool_calls=4),
+        )
+    )
+    assert res_tight.execution_status == "timeout"
+    assert len(tight_client.completions.calls) == 2
+    assert len(res_tight.model_attempts) == 2
+    assert res_tight.budget_usage["model_calls"] == 2
+    assert [ma.attempt for ma in res_tight.model_attempts] == [1, 2]
+    assert all(ma.step_id == "m01" for ma in res_tight.model_attempts)
+
+    # Run timeout exhaustion stops retries immediately and caps per-attempt timeout to remaining budget
+    import time as _time
+
+    def _slow_timeout_once(kwargs: dict[str, Any]) -> Any:
+        _time.sleep(0.12)
+        raise TimeoutError("slow attempt 1")
+
+    slow_client = _FakeOpenAIClient([_slow_timeout_once, AssertionError("Must not retry after run_timeout_ms exhausted")])
+    res_run_to = LiveModelAnalyticsRunner(config=cfg_retry3, client=slow_client, retry_backoff_seconds=0.0).run(
+        RunPlanInput(
+            request_id="req-retry-run-timeout",
+            question="2026-03 cohort_net_sales@1",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+            budget_override=BudgetPolicy(max_model_calls=4, max_tool_calls=4, run_timeout_ms=100),
+        )
+    )
+    assert res_run_to.execution_status == "timeout"
+    assert len(slow_client.completions.calls) == 1
+    assert slow_client.completions.calls[0]["timeout"] <= 0.11
+
+
+def test_live_model_and_bare_sql_zero_retry_on_4xx_and_missing_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openai import AuthenticationError, BadRequestError
+
+    from data_agent.bare_sql_agent import BareTextToSQLRunner
+
+    snap = build_snapshot("bug_lock_145", tmp_path / "snap_4xx.sqlite")
+    cfg = LLMConfig(
+        api_key="sk-testunit0123456789abcdef0123456789",
+        timeout_seconds=10.0,
+        max_retries=3,
+    )
+    plan = RunPlanInput(
+        request_id="req-4xx",
+        question="2026-03 cohort_net_sales@1",
+        snapshot_path=snap.path,
+        snapshot_ref="bug_lock_145",
+        execution_mode="live_model",  # type: ignore[arg-type]
+        budget_override=BudgetPolicy(max_model_calls=6, max_tool_calls=4),
+    )
+
+    for exc_cls, code in ((AuthenticationError, 401), (BadRequestError, 400)):
+        live_client = _FakeOpenAIClient(
+            [
+                _make_httpx_status_error(exc_cls, code, f"client error {code}"),
+                AssertionError(f"Must NOT retry HTTP {code}"),
+            ]
+        )
+        res_live = LiveModelAnalyticsRunner(config=cfg, client=live_client, retry_backoff_seconds=0.0).run(plan)
+        assert res_live.execution_status == "failed"
+        assert len(live_client.completions.calls) == 1
+        assert len(res_live.model_attempts) == 1
+        assert res_live.model_attempts[0].error is not None
+        assert res_live.model_attempts[0].error["retryable"] is False
+
+        bare_client = _FakeOpenAIClient(
+            [
+                _make_httpx_status_error(exc_cls, code, f"client error {code}"),
+                AssertionError(f"Bare SQL must NOT retry HTTP {code}"),
+            ]
+        )
+        res_bare = BareTextToSQLRunner(config=cfg, client=bare_client, retry_backoff_seconds=0.0).run(plan)
+        assert res_bare.execution_status == "failed"
+        assert len(bare_client.completions.calls) == 1
+        assert len(res_bare.model_attempts) == 1
+        assert res_bare.model_attempts[0].error is not None
+        assert res_bare.model_attempts[0].error["retryable"] is False
+
+    # MissingLLMConfigError never retried and always raised
+    for key in ("LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY"):
+        monkeypatch.setenv(key, "")
+    with pytest.raises(MissingLLMConfigError):
+        BareTextToSQLRunner().run(plan)
+    with pytest.raises(MissingLLMConfigError):
+        LiveModelAnalyticsRunner().run(plan)
+
+
+def test_bare_sql_transient_retry_and_sql_null_claim_fairness(tmp_path: Path) -> None:
+    import httpx
+    from openai import APIConnectionError
+
+    from eval_suite.cases import PrivateScoringStore
+    from eval_suite.contract import extract_claims, extract_tool_attempts_and_evidence
+    from eval_suite.scorer import _score_result_dimension
+
+    snap = build_snapshot("edge_cases_multimonth", tmp_path / "snap_zero_base.sqlite")
+    cfg = LLMConfig(
+        api_key="sk-testunit0123456789abcdef0123456789",
+        timeout_seconds=15.0,
+        max_retries=2,
+    )
+    req_obj = httpx.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+    # Zero-baseline SQL returning NULL for refund_rate on 2026-02 mini_program (case_14)
+    null_ratio_sql = (
+        "SELECT "
+        "CASE WHEN COALESCE(SUM(o.paid_amount_cents), 0) = 0 THEN NULL "
+        "ELSE ROUND(CAST(0 AS REAL) / SUM(o.paid_amount_cents), 6) END AS refund_rate "
+        "FROM orders o "
+        "WHERE o.channel = 'mini_program' AND o.status = 'paid' "
+        "AND o.paid_at >= '2026-02-01' AND o.paid_at < '2026-03-01'"
+    )
+    fake_client = _FakeOpenAIClient(
+        [
+            APIConnectionError(request=req_obj),
+            _make_final_response(
+                response_id="chatcmpl-bare-null-1",
+                payload={"sql": null_ratio_sql, "summary": "Zero paid baseline; refund_rate is NULL."},
+                prompt_tokens=300,
+                completion_tokens=60,
+            ),
+        ]
+    )
+    req = {
+        "schema_version": "1.0",
+        "request_id": "req-bare-null-14",
+        "run_id": "run-bare-null-14-01",
+        "session_id": None,
+        "parent_run_id": None,
+        "parent_relation": None,
+        "question": "统计 2026-02 mini_program 渠道的退款率（refund_rate@1）。",
+        "snapshot_ref": "edge_cases_multimonth",
+        "as_of": "2026-04-01T00:00:00Z",
+        "business_date": "2026-03-31",
+        "timezone": "Asia/Shanghai",
+        "scope_ref": "fixture-all",
+        "policy_ref": "policy-v1",
+        "execution_mode": "live_model",
+        "budget": {
+            "max_tool_attempts": 4,
+            "max_model_attempts": 4,
+            "query_timeout_ms": 2000,
+            "run_timeout_ms": 30000,
+            "max_rows": 200,
+            "max_cost_cents": 100,
+        },
+        "resume": False,
+    }
+    out_dir = tmp_path / "bare_null_bundle"
+    exported = export_contract_v1_bundle(
+        request_obj=req,
+        out_dir=out_dir,
+        db_path=snap.path,
+        contracts_dir=CONTRACTS_DIR,
+        llm_config=cfg,
+        llm_client=fake_client,
+        baseline="bare_sql",
+    )
+
+    assert validate_bundle_dir(out_dir, contracts_dir=CONTRACTS_DIR)["valid"] is True
+    ledger = EvalLedger(tmp_path / "bare_null_ledger.sqlite")
+    ingest = ingest_bundle(ledger, out_dir, experiment_id="exp-bare-null")
+    assert ingest.ingest_status == IngestStatus.SCOREABLE, [d.message for d in ingest.diagnostics]
+
+    # Retry accounted cleanly across 2 distinct model spans; no ext.guardrail_audit on bare_sql
+    assert exported.result["budget_usage"]["physical_model_attempts"] == 2
+    m_starts = [e for e in exported.events if e["type"] == "model.started"]
+    assert len(m_starts) == 2
+    assert len({e["span_id"] for e in m_starts}) == 2
+    assert [e["payload"]["attempt"] for e in m_starts] == [1, 2]
+    assert not any(e["type"] == "ext.guardrail_audit" for e in exported.events)
+
+    # SQL NULL emitted valid null-valued claim passing case_14 result dimension (no MISSING_METRIC_CLAIM!)
+    rr_claims = [c for c in exported.result["claims"] if c["value_key"] == "refund_rate"]
+    assert len(rr_claims) == 1
+    assert rr_claims[0]["value"] is None
+    assert rr_claims[0]["unit"] == "ratio"
+    assert rr_claims[0]["currency"] is None
+
+    gold_store = PrivateScoringStore(REPO_ROOT / "scoring_store" / "dev_v1" / "gold.json")
+    gold_14 = gold_store.get_gold("case_14_metric_zero_baseline_mini_program")
+    norm_claims = extract_claims(exported.result, exported.events[-1]["payload"])
+    _, ev_map = extract_tool_attempts_and_evidence(
+        [{"event_type": e["type"], **e} for e in exported.events],
+        run_id=exported.run_id,
+        default_snapshot="edge_cases_multimonth",
+    )
+    dim_res = _score_result_dimension(gold_14, norm_claims, evidence_map=ev_map)
+    assert dim_res.status.value == "pass", dim_res.reason_codes
+
+    # Also verify SQL NULL on a *_cents column exports cleanly without schema errors
+    null_cents_client = _FakeOpenAIClient(
+        [
+            _make_final_response(
+                response_id="chatcmpl-bare-null-cents",
+                payload={
+                    "sql": "SELECT SUM(paid_amount_cents) AS paid_cents FROM orders WHERE channel = 'none'",
+                    "summary": "No rows matched.",
+                },
+            )
+        ]
+    )
+    out_cents = tmp_path / "bare_null_cents"
+    exp_cents = export_contract_v1_bundle(
+        request_obj={**req, "request_id": "req-bare-null-cents", "run_id": "run-bare-null-cents-01"},
+        out_dir=out_cents,
+        db_path=snap.path,
+        contracts_dir=CONTRACTS_DIR,
+        llm_config=cfg,
+        llm_client=null_cents_client,
+        baseline="bare_sql",
+    )
+    assert validate_bundle_dir(out_cents, contracts_dir=CONTRACTS_DIR)["valid"] is True
+    assert exp_cents.result["claims"][0]["value_key"] == "paid_cents"
+    assert exp_cents.result["claims"][0]["value"] is None
+
+
+def test_live_model_per_attempt_sse_callbacks_on_simulated_timeout_retry(tmp_path: Path) -> None:
+    cfg = _test_llm_config(with_rates=True)
+    snap = build_snapshot("bug_lock_145", tmp_path / "sse_retry.sqlite")
+    fake_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-sse-1",
+                tool_calls=[("c1", "check_data_completeness", {"from": "2026-03-01", "to": "2026-04-01"})],
+            ),
+            _make_tool_call_response(
+                response_id="chatcmpl-sse-2",
+                tool_calls=[
+                    ("c2", "query_metric", {"metric": "cohort_net_sales@1", "from": "2026-03-01", "to": "2026-04-01"})
+                ],
+            ),
+            _make_final_response(
+                response_id="chatcmpl-sse-3",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "Recovered on attempt 2: 14500 cents.",
+                    "claims": [
+                        {"kind": "observed", "evidence_id": "ev02", "value_key": "net_cents", "value": 14500, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev02", "value_key": "paid_cents", "value": 16000, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev02", "value_key": "refund_cents", "value": 1500, "currency": "CNY"},
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+            ),
+        ]
+    )
+    streamed: list[tuple[str, dict[str, Any]]] = []
+    res = LiveModelAnalyticsRunner(config=cfg, client=fake_client).run(
+        RunPlanInput(
+            request_id="req-sse-retry",
+            question="统计 2026-03 cohort_net_sales@1",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+            budget_override=BudgetPolicy(max_tool_calls=8, max_model_calls=4),
+            simulate_timeout_retry_step=2,
+        ),
+        event_callback=lambda et, payload: streamed.append((et, payload)),
+    )
+    assert res.answer_outcome == "answered"
+
+    st02_events = [
+        (et, p)
+        for et, p in streamed
+        if et in ("tool_start", "tool_result") and p.get("step_id") == "st02"
+    ]
+    assert len(st02_events) == 4
+    assert st02_events[0][0] == "tool_start"
+    assert st02_events[0][1]["attempt"] == 1
+    assert st02_events[1][0] == "tool_result"
+    assert st02_events[1][1]["attempt"] == 1
+    assert st02_events[1][1]["status"] == "timeout"
+    assert st02_events[1][1]["code"] == "timeout"
+    assert st02_events[1][1]["executed"] is True
+    assert st02_events[2][0] == "tool_start"
+    assert st02_events[2][1]["attempt"] == 2
+    assert st02_events[3][0] == "tool_result"
+    assert st02_events[3][1]["attempt"] == 2
+    assert st02_events[3][1]["status"] == "ok"
+    assert st02_events[3][1]["code"] is None
+    assert "ev02" in st02_events[3][1]["evidence_ids"]
+
+
+def test_guardrail_audit_captures_raw_proposal_fixes_l1688_and_passes_contract_and_privacy(
+    tmp_path: Path,
+) -> None:
+    from eval_suite.privacy import scan_payload as eval_scan_payload
+
+    cfg = _test_llm_config(with_rates=True)
+    snap = build_snapshot("bug_lock_145", tmp_path / "snap_audit.sqlite")
+
+    # 1. L1688 fix: fabricated claim rejected + real claims backfilled -> rejected_claims preserved, raw_proposal captured!
+    fab_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-ga-1",
+                tool_calls=[
+                    ("c1", "query_metric", {"metric": "cohort_net_sales@1", "from": "2026-03-01", "to": "2026-04-01"})
+                ],
+            ),
+            _make_final_response(
+                response_id="chatcmpl-ga-2",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "Net sales is 99999 cents.",
+                    "claims": [
+                        {
+                            "kind": "observed",
+                            "evidence_id": "ev99",
+                            "value_key": "net_cents",
+                            "value": 99999,
+                            "currency": "CNY",
+                            "dimension_key": {"channel": "app", "customer_id": "13800138000"},
+                        }
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+            ),
+        ]
+    )
+    res_fab = LiveModelAnalyticsRunner(config=cfg, client=fab_client).run(
+        RunPlanInput(
+            request_id="req-audit-l1688",
+            question="2026-03 cohort_net_sales@1",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert res_fab.verification is not None
+    # L1688 bug previously wiped rejected_claims to [] after backfill recheck!
+    assert len(res_fab.verification.rejected_claims) == 1
+    assert any(c["value_key"] == "net_cents" and c["value"] == 14500 for c in res_fab.claims)
+    assert res_fab.guardrail_audit is not None
+    iv_fab = res_fab.guardrail_audit["interventions"]
+    assert iv_fab["claims_rejected_count"] == 1
+    assert iv_fab["claims_backfilled_count"] == 3
+    assert iv_fab["any_post_repair"] is True
+    assert iv_fab["any_guardrail_intervention"] is True
+    raw_fab = res_fab.guardrail_audit["raw_proposal"]
+    assert raw_fab["outcome"] == "answered"
+    assert raw_fab["reason_code"] == "OK"
+    assert len(raw_fab["claims"]) == 1
+    assert raw_fab["claims"][0]["value_cents"] == 99999
+    assert raw_fab["claims"][0]["evidence_id"] == "ev99"
+    # Forbidden key customer_id / mobile PII stripped from raw_proposal.claims[].dimension_key
+    assert "customer_id" not in raw_fab["claims"][0]["dimension_key"]
+    assert_no_sensitive_leaks(res_fab.guardrail_audit, artifact_name="guardrail_audit_fab")
+    assert eval_scan_payload(res_fab.guardrail_audit).passed is True
+
+    # 2. Bundle export: hallucination repaired + privacy clean + Contract v1.0 schema valid + scoreable ingest
+    halluc_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-ga-h1",
+                tool_calls=[
+                    ("c1", "query_metric", {"metric": "cohort_net_sales@1", "from": "2026-03-01", "to": "2026-04-01"})
+                ],
+            ),
+            _make_final_response(
+                response_id="chatcmpl-ga-h2",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "Naive total is 24500 cents with SENTINEL_SECRET_LEAK01.",
+                    "claims": [
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "net_cents", "value": 24500, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "paid_cents", "value": 16000, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "refund_cents", "value": 1500, "currency": "CNY"},
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+            ),
+        ]
+    )
+    req = {
+        "schema_version": "1.0",
+        "request_id": "req-audit-bundle",
+        "run_id": "run-audit-bundle-01",
+        "session_id": None,
+        "parent_run_id": None,
+        "parent_relation": None,
+        "question": "2026-03 cohort_net_sales@1 是多少？",
+        "snapshot_ref": "bug_lock_145",
+        "as_of": "2026-04-01T00:00:00Z",
+        "business_date": "2026-03-31",
+        "timezone": "Asia/Shanghai",
+        "scope_ref": "scope-all",
+        "policy_ref": "policy-v1",
+        "execution_mode": "live_model",
+        "budget": {
+            "max_tool_attempts": 8,
+            "max_model_attempts": 6,
+            "query_timeout_ms": 2000,
+            "run_timeout_ms": 30000,
+            "max_rows": 200,
+            "max_cost_cents": 100,
+        },
+        "resume": False,
+    }
+    out_dir = tmp_path / "bundle_audit_halluc"
+    exported = export_contract_v1_bundle(
+        request_obj=req,
+        out_dir=out_dir,
+        db_path=snap.path,
+        contracts_dir=CONTRACTS_DIR,
+        llm_config=cfg,
+        llm_client=halluc_client,
+    )
+    assert validate_bundle_dir(out_dir, contracts_dir=CONTRACTS_DIR)["valid"] is True
+    ledger = EvalLedger(tmp_path / "ledger_audit.sqlite")
+    ingest = ingest_bundle(ledger, out_dir, experiment_id="exp-audit")
+    assert ingest.ingest_status == IngestStatus.SCOREABLE, [d.message for d in ingest.diagnostics]
+    assert ingest.privacy_passed is True
+
+    audit_events = [e for e in exported.events if e["type"] == "ext.guardrail_audit"]
+    assert len(audit_events) == 1
+    audit_ev = audit_events[0]
+    assert exported.events[-2]["type"] == "ext.guardrail_audit"
+    assert exported.events[-1]["type"] == "run.finished"
+    assert audit_ev["seq"] == exported.events[-1]["seq"] - 1
+    assert audit_ev["span_kind"] == "run"
+    assert audit_ev["span_id"] == exported.events[0]["span_id"]
+    assert audit_ev["parent_span_id"] is None
+    assert eval_scan_payload(audit_ev).passed is True
+
+    ap = audit_ev["payload"]
+    assert ap["skippable"] is True
+    assert ap["audit_version"] == 1
+    assert ap["interventions"]["claims_repaired_count"] == 1
+    assert ap["interventions"]["summary_fallback"] is True
+    assert ap["interventions"]["any_post_repair"] is True
+    assert ap["interventions"]["any_guardrail_intervention"] is True
+    assert ap["raw_proposal"]["claims"][0]["value_cents"] == 24500
+    assert exported.result["claims"][0]["value"] == 14500
+
+    # 3. Clean run has zero interventions (any_post_repair=False, any_guardrail_intervention=False)
+    clean_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-ga-c1",
+                tool_calls=[
+                    ("c1", "query_metric", {"metric": "cohort_net_sales@1", "from": "2026-03-01", "to": "2026-04-01"})
+                ],
+            ),
+            _make_final_response(
+                response_id="chatcmpl-ga-c2",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "2026-03 cohort_net_sales@1 is 14500 cents (paid 16000, refund 1500).",
+                    "claims": [
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "net_cents", "value": 14500, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "paid_cents", "value": 16000, "currency": "CNY"},
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "refund_cents", "value": 1500, "currency": "CNY"},
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+            ),
+        ]
+    )
+    res_clean = LiveModelAnalyticsRunner(config=cfg, client=clean_client).run(
+        RunPlanInput(
+            request_id="req-audit-clean",
+            question="2026-03 cohort_net_sales@1",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert res_clean.guardrail_audit is not None
+    assert res_clean.guardrail_audit["interventions"]["any_post_repair"] is False
+    assert res_clean.guardrail_audit["interventions"]["any_guardrail_intervention"] is False
+
+    # 4. Missing partition downgrade + denied short-circuit + missing window strip/intercept + json fallback
+    md_snap = build_snapshot("demo_missing_data", tmp_path / "md_audit.sqlite")
+    md_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-ga-md1",
+                tool_calls=[("c1", "check_data_completeness", {"from": "2026-03-01", "to": "2026-04-01"})],
+            ),
+            _make_final_response(
+                response_id="chatcmpl-ga-md2",
+                payload="Not valid JSON at all!",
+            ),
+        ]
+    )
+    res_md = LiveModelAnalyticsRunner(config=cfg, client=md_client).run(
+        RunPlanInput(
+            request_id="req-audit-md",
+            question="2026-03 降幅原因",
+            snapshot_path=md_snap.path,
+            snapshot_ref="demo_missing_data",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert res_md.guardrail_audit is not None
+    iv_md = res_md.guardrail_audit["interventions"]
+    assert iv_md["json_parse_fallback"] is True
+    assert iv_md["downgraded_to_partial"] is True
+    assert iv_md["outcome_overridden"] is True
+    assert iv_md["limitation_injected"] is True
+
+    # Denied short-circuit sets denied_short_circuit=True
+    deny_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-ga-dn1",
+                tool_calls=[("c1", "inspect_metric_definition", {"metric": "cohort_net_sales@1"})],
+            )
+        ]
+    )
+    res_deny = LiveModelAnalyticsRunner(config=cfg, client=deny_client).run(
+        RunPlanInput(
+            request_id="req-audit-deny",
+            question="2026-03 cohort_net_sales@1",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            scope_ref="scope-sales-only",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert res_deny.guardrail_audit is not None
+    assert res_deny.guardrail_audit["interventions"]["denied_short_circuit"] is True
+    assert res_deny.guardrail_audit["interventions"]["any_guardrail_intervention"] is True
+
+    # Missing time window strips tools + catches clarification has_clarification without raw "question" key
+    mp_client = _FakeOpenAIClient(
+        [
+            _make_final_response(
+                response_id="chatcmpl-ga-mp1",
+                payload={
+                    "answer_outcome": "clarification_required",
+                    "reason_code": "MISSING_TIME_INTERVAL",
+                    "summary": "请指定时间范围。",
+                    "claims": [],
+                    "limitations": ["Analysis time interval was not specified."],
+                    "clarification": {"question": "请问您要查询哪个月？", "options": ["2026-03"]},
+                },
+            )
+        ]
+    )
+    res_mp = LiveModelAnalyticsRunner(config=cfg, client=mp_client).run(
+        RunPlanInput(
+            request_id="req-audit-mp",
+            question="请统计 cohort_net_sales@1 净销售额",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert res_mp.guardrail_audit is not None
+    assert res_mp.guardrail_audit["interventions"]["missing_window_tool_stripped"] is True
+    assert res_mp.guardrail_audit["raw_proposal"]["has_clarification"] is True
+    assert_no_sensitive_leaks(res_mp.guardrail_audit, artifact_name="guardrail_audit_mp")
+    assert eval_scan_payload(res_mp.guardrail_audit).passed is True
+
+    # Missing window tool call interception + budget salvage + text/bool raw claims
+    mp_intercept_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-ga-mpi",
+                tool_calls=[
+                    ("c1", "query_metric", {"metric": "cohort_net_sales@1", "from": "2026-03-01", "to": "2026-04-01"})
+                ],
+            )
+        ]
+    )
+    res_mpi = LiveModelAnalyticsRunner(config=cfg, client=mp_intercept_client).run(
+        RunPlanInput(
+            request_id="req-audit-mpi",
+            question="请统计 cohort_net_sales@1 净销售额",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert res_mpi.guardrail_audit is not None
+    assert res_mpi.guardrail_audit["interventions"]["missing_window_tool_stripped"] is True
+    assert res_mpi.guardrail_audit["interventions"]["missing_window_tool_intercepted"] is True
+    assert res_mpi.guardrail_audit["interventions"]["outcome_overridden"] is True
+
+    salvage_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-ga-salv",
+                tool_calls=[
+                    ("c1", "query_metric", {"metric": "cohort_net_sales@1", "from": "2026-03-01", "to": "2026-04-01"})
+                ],
+            )
+        ]
+    )
+    res_salv = LiveModelAnalyticsRunner(config=cfg, client=salvage_client).run(
+        RunPlanInput(
+            request_id="req-audit-salv",
+            question="2026-03 cohort_net_sales@1",
+            snapshot_path=snap.path,
+            snapshot_ref="bug_lock_145",
+            execution_mode="live_model",  # type: ignore[arg-type]
+            budget_override=BudgetPolicy(max_model_calls=1, max_tool_calls=4),
+        )
+    )
+    assert res_salv.guardrail_audit is not None
+    assert res_salv.guardrail_audit["interventions"]["budget_or_timeout_salvage"] is True
+    assert res_salv.guardrail_audit["interventions"]["claims_backfilled_count"] == 3
+
+    # Text/bool raw claims preserve value & kind in raw_proposal.claims[*]
+    rd_snap = build_snapshot("demo_refund_driven", tmp_path / "snap_audit_rd.sqlite")
+    text_bool_client = _FakeOpenAIClient(
+        [
+            _make_tool_call_response(
+                response_id="chatcmpl-ga-tb1",
+                tool_calls=[
+                    (
+                        "c1",
+                        "inspect_refund_composition",
+                        {
+                            "metric": "cohort_net_sales@1",
+                            "from": "2026-03-01",
+                            "to": "2026-04-01",
+                            "previous_from": "2026-02-01",
+                            "previous_to": "2026-03-01",
+                            "channel": "app",
+                        },
+                    ),
+                    (
+                        "c2",
+                        "reconcile_totals",
+                        {
+                            "metric": "cohort_net_sales@1",
+                            "dimension": "channel",
+                            "from": "2026-03-01",
+                            "to": "2026-04-01",
+                            "previous_from": "2026-02-01",
+                            "previous_to": "2026-03-01",
+                        },
+                    ),
+                ],
+            ),
+            _make_final_response(
+                response_id="chatcmpl-ga-tb2",
+                payload={
+                    "answer_outcome": "answered",
+                    "reason_code": "OK",
+                    "summary": "top reason product_defect, reconciled true.",
+                    "claims": [
+                        {"kind": "observed", "evidence_id": "ev01", "value_key": "top_reason", "value": "product_defect", "currency": None},
+                        {"kind": "observed", "evidence_id": "ev02", "value_key": "reconciled", "value": True, "currency": None},
+                    ],
+                    "limitations": [],
+                    "clarification": None,
+                },
+            ),
+        ]
+    )
+    res_tb = LiveModelAnalyticsRunner(config=cfg, client=text_bool_client).run(
+        RunPlanInput(
+            request_id="req-audit-tb",
+            question="2026-03 退款构成与核对",
+            snapshot_path=rd_snap.path,
+            snapshot_ref="demo_refund_driven",
+            execution_mode="live_model",  # type: ignore[arg-type]
+        )
+    )
+    assert res_tb.guardrail_audit is not None
+    raw_tb_claims = {c["value_key"]: c for c in res_tb.guardrail_audit["raw_proposal"]["claims"]}
+    assert raw_tb_claims["top_reason"]["value"] == "product_defect"
+    assert raw_tb_claims["top_reason"]["unit"] == "text"
+    assert raw_tb_claims["top_reason"]["kind"] == "observed"
+    assert raw_tb_claims["reconciled"]["value"] is True
+    assert raw_tb_claims["reconciled"]["kind"] == "observed"
+
+    # rule_baseline bundle MUST NOT emit ext.guardrail_audit
+    out_rule = tmp_path / "bundle_rule_no_audit"
+    exp_rule = export_contract_v1_bundle(
+        request_obj={**req, "request_id": "req-rule-no-audit", "run_id": "run-rule-no-audit-01", "execution_mode": "rule_baseline"},
+        out_dir=out_rule,
+        db_path=snap.path,
+        contracts_dir=CONTRACTS_DIR,
+    )
+    assert validate_bundle_dir(out_rule, contracts_dir=CONTRACTS_DIR)["valid"] is True
+    assert not any(e["type"] == "ext.guardrail_audit" for e in exp_rule.events)
+
 

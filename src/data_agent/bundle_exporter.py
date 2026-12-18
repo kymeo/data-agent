@@ -874,6 +874,28 @@ def export_contract_v1_bundle(
     reason_code = _map_reason_code(internal.reason_code)
     run_usage = getattr(internal, "usage", None)
 
+    # 3b. Emit Contract v1.0 skippable ext.guardrail_audit (live_model only) BEFORE run.finished
+    guardrail_audit = getattr(internal, "guardrail_audit", None)
+    if isinstance(guardrail_audit, dict):
+        audit_seq = _next_seq()
+        events.append(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "producer_id": PRODUCER_ID,
+                "event_id": _next_event_id(audit_seq),
+                "seq": audit_seq,
+                "occurred_at": utc_now_iso(),
+                "session_id": session_id,
+                "run_id": run_id,
+                "trace_id": trace_id,
+                "span_id": root_span_id,
+                "parent_span_id": None,
+                "span_kind": "run",
+                "type": "ext.guardrail_audit",
+                "payload": dict(guardrail_audit),
+            }
+        )
+
     # 4. Emit run.finished (unique terminal event at seq = last_seq)
     final_seq = _next_seq()
     terminal_event_id = _next_event_id(final_seq)

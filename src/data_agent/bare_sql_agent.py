@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -22,17 +23,20 @@ import threading
 import time
 from typing import Any, Literal
 
-from openai import APIConnectionError, APIError, APITimeoutError, OpenAI
+from openai import OpenAI
 
 from data_agent.access import BudgetExceededError, BudgetTracker, resolve_budget_policy
-from data_agent.env_config import LLMConfig, load_llm_config
+from data_agent.env_config import LLMConfig, MissingLLMConfigError, load_llm_config
 from data_agent.llm_agent import (
     LiveRunResult,
     ModelAttemptRecord,
     _aggregate_run_usage,
+    _classify_upstream_error,
+    _compute_retry_backoff,
     _extract_json_object,
     _extract_usage_from_response,
     _sanitize_free_text,
+    _wait_retry_backoff,
 )
 from data_agent.planner import (
     RunPlanInput,
@@ -237,6 +241,8 @@ def _sanitize_scalar(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
         if value.is_integer():
             return int(value)
         return round(value, 6)
@@ -261,7 +267,7 @@ def _sanitize_rows_to_evidence_values(rows: list[dict[str, Any]]) -> tuple[dict[
                 continue
             val = _sanitize_scalar(raw_v)
             values[key] = val
-            if val != "[REDACTED]" and isinstance(val, (int, float, str, bool)):
+            if val != "[REDACTED]" and (val is None or isinstance(val, (int, float, str, bool))):
                 cur = "CNY" if (isinstance(val, int) and not isinstance(val, bool) and key.endswith("_cents")) else None
                 claims.append(
                     {
@@ -298,9 +304,11 @@ class BareTextToSQLRunner:
         config: LLMConfig | None = None,
         *,
         client: Any | None = None,
+        retry_backoff_seconds: float = 0.2,
     ) -> None:
         self._config = config
         self._client = client
+        self._retry_backoff_seconds = max(float(retry_backoff_seconds), 0.0)
 
     def _resolve_config_and_client(self) -> tuple[LLMConfig, Any]:
         cfg = self._config if self._config is not None else load_llm_config()
@@ -371,6 +379,9 @@ class BareTextToSQLRunner:
                 timeline=timeline,
             )
 
+        def _remaining_run_seconds() -> float:
+            return (policy.run_timeout_ms / 1000.0) - (time.monotonic() - t_run_start)
+
         if plan.cancel_event is not None and plan.cancel_event.is_set():
             return _make_result(
                 execution_status="cancelled",
@@ -379,6 +390,17 @@ class BareTextToSQLRunner:
                 claims=[],
                 limitations=["Execution cancelled by caller."],
                 reason_code="query_cancelled",
+            )
+
+        remaining_s = _remaining_run_seconds()
+        if remaining_s <= 0:
+            return _make_result(
+                execution_status="timeout",
+                answer_outcome=None,
+                summary="Bare SQL baseline exceeded run_timeout_ms before SQL generation.",
+                claims=[],
+                limitations=["Run exceeded wall-clock timeout budget."],
+                reason_code="timeout",
             )
 
         try:
@@ -399,70 +421,113 @@ class BareTextToSQLRunner:
             {"role": "user", "content": user_prompt},
         ]
 
-        remaining_s = max((policy.run_timeout_ms / 1000.0) - (time.monotonic() - t_run_start), 0.1)
-        call_timeout = min(cfg.timeout_seconds, remaining_s)
-
-        t_m0 = time.monotonic()
-        try:
-            resp = client.chat.completions.create(
-                model=cfg.model,
-                messages=messages,
-                temperature=0,
-                timeout=call_timeout,
-                extra_body=cfg.thinking_extra_body(),
-            )
-        except (TimeoutError, APITimeoutError) as exc:
-            elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
-            safe_err = _sanitize_free_text(str(exc), fallback="Model request timed out.", secret_to_strip=cfg.api_key)
-            model_attempts.append(
-                ModelAttemptRecord(
-                    step_id="m01",
-                    attempt=1,
-                    status="timeout",
-                    observation_event_ids=[],
-                    action=None,
-                    usage=None,
-                    elapsed_ms=elapsed_m,
-                    error={"code": "MODEL_TIMEOUT", "message": safe_err, "retryable": True},
+        max_retries = max(int(cfg.max_retries), 0)
+        attempt_num = 1
+        resp: Any = None
+        elapsed_m = 0
+        while True:
+            call_timeout = min(cfg.timeout_seconds, remaining_s)
+            t_m0 = time.monotonic()
+            try:
+                resp = client.chat.completions.create(
+                    model=cfg.model,
+                    messages=messages,
+                    temperature=0,
+                    timeout=call_timeout,
+                    extra_body=cfg.thinking_extra_body(),
                 )
-            )
-            timeline.append(("model", 0))
-            return _make_result(
-                execution_status="timeout",
-                answer_outcome=None,
-                summary="Bare SQL baseline timed out during SQL generation.",
-                claims=[],
-                limitations=["Upstream model timed out."],
-                reason_code="timeout",
-            )
-        except (APIConnectionError, APIError, Exception) as exc:
-            elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
-            safe_err = _sanitize_free_text(
-                str(exc), fallback="Upstream model invocation failed.", secret_to_strip=cfg.api_key
-            )
-            model_attempts.append(
-                ModelAttemptRecord(
-                    step_id="m01",
-                    attempt=1,
-                    status="error",
-                    observation_event_ids=[],
-                    action=None,
-                    usage=None,
-                    elapsed_ms=elapsed_m,
-                    error={"code": "MODEL_API_ERROR", "message": safe_err, "retryable": True},
+                elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
+                break
+            except MissingLLMConfigError:
+                raise
+            except Exception as exc:
+                elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
+                att_status, err_code, retryable = _classify_upstream_error(exc)
+                fallback_err = (
+                    "Model request timed out."
+                    if att_status == "timeout"
+                    else "Upstream model invocation failed."
                 )
-            )
-            timeline.append(("model", 0))
-            return _make_result(
-                execution_status="failed",
-                answer_outcome=None,
-                summary=f"Bare SQL baseline model error: {safe_err}",
-                claims=[],
-                limitations=["Upstream model API error."],
-                reason_code="model_api_error",
-            )
+                safe_err = _sanitize_free_text(str(exc), fallback=fallback_err, secret_to_strip=cfg.api_key)
+                model_attempts.append(
+                    ModelAttemptRecord(
+                        step_id="m01",
+                        attempt=attempt_num,
+                        status=att_status,
+                        observation_event_ids=[],
+                        action=None,
+                        usage=None,
+                        elapsed_ms=elapsed_m,
+                        error={"code": err_code, "message": safe_err, "retryable": retryable},
+                    )
+                )
+                timeline.append(("model", len(model_attempts) - 1))
 
-        elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
+                budget_blocked_retry = False
+                if retryable and attempt_num <= max_retries:
+                    if plan.cancel_event is not None and plan.cancel_event.is_set():
+                        return _make_result(
+                            execution_status="cancelled",
+                            answer_outcome=None,
+                            summary="Bare SQL baseline cancelled before retry.",
+                            claims=[],
+                            limitations=["Execution cancelled before upstream retry."],
+                            reason_code="query_cancelled",
+                        )
+                    rem_before_wait = _remaining_run_seconds()
+                    if rem_before_wait > 0.0:
+                        if budget.model_attempts >= budget.policy.max_model_calls:
+                            budget_blocked_retry = True
+                        else:
+                            backoff_s = _compute_retry_backoff(
+                                attempt_num,
+                                rem_before_wait,
+                                base_seconds=self._retry_backoff_seconds,
+                            )
+                            if _wait_retry_backoff(backoff_s, plan.cancel_event):
+                                return _make_result(
+                                    execution_status="cancelled",
+                                    answer_outcome=None,
+                                    summary="Bare SQL baseline cancelled during retry backoff.",
+                                    claims=[],
+                                    limitations=["Execution cancelled during upstream retry backoff."],
+                                    reason_code="query_cancelled",
+                                )
+                            rem_after_wait = _remaining_run_seconds()
+                            if rem_after_wait > 0.0:
+                                try:
+                                    budget.reserve_model_attempt()
+                                except BudgetExceededError:
+                                    budget_blocked_retry = True
+                                else:
+                                    remaining_s = rem_after_wait
+                                    attempt_num += 1
+                                    continue
+
+                if att_status == "timeout":
+                    lims = ["Upstream model timed out."]
+                    if budget_blocked_retry:
+                        lims.append("Model attempt budget exhausted before retry.")
+                    return _make_result(
+                        execution_status="timeout",
+                        answer_outcome=None,
+                        summary="Bare SQL baseline timed out during SQL generation.",
+                        claims=[],
+                        limitations=lims,
+                        reason_code="timeout",
+                    )
+                lims = ["Upstream model API error."]
+                if budget_blocked_retry:
+                    lims.append("Model attempt budget exhausted before retry.")
+                return _make_result(
+                    execution_status="failed",
+                    answer_outcome=None,
+                    summary=f"Bare SQL baseline model error: {safe_err}",
+                    claims=[],
+                    limitations=lims,
+                    reason_code="model_api_error",
+                )
+
         usage_dict = _extract_usage_from_response(resp, cfg)
         raw_req_id = getattr(resp, "id", None)
         provider_req_id = str(raw_req_id).strip()[:128] if isinstance(raw_req_id, str) and raw_req_id.strip() else None
@@ -473,7 +538,7 @@ class BareTextToSQLRunner:
             model_attempts.append(
                 ModelAttemptRecord(
                     step_id="m01",
-                    attempt=1,
+                    attempt=attempt_num,
                     status="ok",
                     observation_event_ids=[],
                     action={"kind": "finish", "answer_outcome": "partial", "claims": [], "limitations": ["No executable SQL produced."]},
@@ -484,7 +549,7 @@ class BareTextToSQLRunner:
                     provider_request_id=provider_req_id,
                 )
             )
-            timeline.append(("model", 0))
+            timeline.append(("model", len(model_attempts) - 1))
             return _make_result(
                 execution_status="completed",
                 answer_outcome="partial",
@@ -506,7 +571,7 @@ class BareTextToSQLRunner:
         model_attempts.append(
             ModelAttemptRecord(
                 step_id="m01",
-                attempt=1,
+                attempt=attempt_num,
                 status="ok",
                 observation_event_ids=[],
                 action={
@@ -521,7 +586,7 @@ class BareTextToSQLRunner:
                 provider_request_id=provider_req_id,
             )
         )
-        timeline.append(("model", 0))
+        timeline.append(("model", len(model_attempts) - 1))
 
         # Execute raw SQL through 3-layer read-only SQLite guard
         t_q0 = time.monotonic()

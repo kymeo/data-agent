@@ -15,11 +15,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import re
 import time
 from typing import Any, Literal
 
-from openai import APIConnectionError, APIError, APITimeoutError, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
 
 from data_agent.access import (
     BudgetExceededError,
@@ -27,7 +28,7 @@ from data_agent.access import (
     resolve_budget_policy,
     resolve_trusted_scope,
 )
-from data_agent.env_config import LLMConfig, load_llm_config
+from data_agent.env_config import LLMConfig, MissingLLMConfigError, load_llm_config
 from data_agent.planner import (
     InternalRunResult,
     RunPlanInput,
@@ -36,7 +37,7 @@ from data_agent.planner import (
     _derive_intervals_from_question,
     _detect_metric_in_question,
 )
-from data_agent.privacy import scan_sensitive_leaks
+from data_agent.privacy import FORBIDDEN_KEYS, scan_sensitive_leaks
 from data_agent.sqlite_engine import ReadOnlySQLiteEngine
 from data_agent.time_money import HalfOpenInterval
 from data_agent.tools import TOOL_VERSION, GovernedToolbox, ToolInvocationResult
@@ -298,6 +299,7 @@ class LiveRunResult(InternalRunResult):
     usage: dict[str, Any] | None = None
     timeline: list[tuple[Literal["model", "tool"], int]] = field(default_factory=list)
     verification: ClaimVerificationResult | None = None
+    guardrail_audit: dict[str, Any] | None = None
 
 
 def _values_equal(actual: Any, claimed: Any) -> bool:
@@ -870,6 +872,246 @@ def _merge_missing_evidence_claims(
     return merged
 
 
+def _classify_upstream_error(exc: BaseException) -> tuple[Literal["timeout", "error"], str, bool]:
+    """Classify an upstream LLM exception into (attempt_status, error_code, retryable).
+
+    Only transient network/timeout/rate-limit/5xx upstream failures are retryable.
+    4xx auth/bad-request errors and local programming/config errors are NEVER retried.
+    """
+    if isinstance(exc, (TimeoutError, APITimeoutError)):
+        return "timeout", "MODEL_TIMEOUT", True
+    if isinstance(exc, APIConnectionError):
+        return "error", "MODEL_API_ERROR", True
+    if isinstance(exc, RateLimitError):
+        return "error", "MODEL_RATE_LIMIT", True
+    if isinstance(exc, APIStatusError):
+        status_code = getattr(exc, "status_code", None)
+        if status_code == 429:
+            return "error", "MODEL_RATE_LIMIT", True
+        if isinstance(status_code, int) and 500 <= status_code < 600:
+            return "error", "MODEL_API_ERROR", True
+        return "error", "MODEL_API_ERROR", False
+    return "error", "MODEL_API_ERROR", False
+
+
+def _compute_retry_backoff(attempt_num: int, remaining_s: float, *, base_seconds: float) -> float:
+    """Compute bounded exponential backoff strictly capped by remaining run budget."""
+    if remaining_s <= 0.0 or base_seconds <= 0.0:
+        return 0.0
+    raw = base_seconds * (2 ** max(attempt_num - 1, 0))
+    cap = max(remaining_s - 0.02, 0.0) if remaining_s > 0.02 else 0.0
+    return min(raw, cap)
+
+
+def _wait_retry_backoff(backoff_s: float, cancel_event: Any | None) -> bool:
+    """Sleep for `backoff_s` seconds (cancel-aware). Returns True iff cancelled."""
+    if backoff_s <= 0.0:
+        return bool(cancel_event is not None and cancel_event.is_set())
+    if cancel_event is not None:
+        return bool(cancel_event.wait(timeout=backoff_s))
+    time.sleep(backoff_s)
+    return False
+
+
+def _sanitize_audit_str(
+    value: Any,
+    *,
+    max_len: int = 128,
+    secret_to_strip: str | None = None,
+) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if secret_to_strip and secret_to_strip in cleaned:
+        return None
+    if scan_sensitive_leaks(cleaned):
+        return None
+    return cleaned[:max_len]
+
+
+def _sanitize_audit_dimension_key(
+    raw_dim: Any,
+    *,
+    secret_to_strip: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(raw_dim, Mapping):
+        return {}
+    clean: dict[str, Any] = {}
+    for raw_k, raw_v in raw_dim.items():
+        if len(clean) >= 8:
+            break
+        key = _sanitize_audit_str(str(raw_k), max_len=64, secret_to_strip=secret_to_strip)
+        if not key:
+            continue
+        k_low = key.lower()
+        if k_low in FORBIDDEN_KEYS or k_low == "question":
+            continue
+        if raw_v is None or isinstance(raw_v, (bool, int)):
+            clean[key] = raw_v
+        elif isinstance(raw_v, float):
+            clean[key] = round(raw_v, 6) if math.isfinite(raw_v) else None
+        elif isinstance(raw_v, str):
+            safe_v = _sanitize_audit_str(raw_v, max_len=64, secret_to_strip=secret_to_strip)
+            if safe_v is not None:
+                clean[key] = safe_v
+    return clean
+
+
+def _project_raw_proposal_claims(
+    raw_claims: Sequence[Any],
+    committed_evidence: Mapping[str, Mapping[str, Any]],
+    *,
+    secret_to_strip: str | None = None,
+) -> list[dict[str, Any]]:
+    """Project pre-guardrail LLM claim proposals into privacy-clean audit records."""
+    projected: list[dict[str, Any]] = []
+    for item in raw_claims[:50]:
+        if not isinstance(item, Mapping):
+            continue
+        ev_id = _sanitize_audit_str(item.get("evidence_id"), max_len=128, secret_to_strip=secret_to_strip)
+        ev = committed_evidence.get(ev_id) if ev_id else None
+        vk = _sanitize_audit_str(item.get("value_key"), max_len=128, secret_to_strip=secret_to_strip)
+        raw_metric = _sanitize_audit_str(item.get("metric"), max_len=128, secret_to_strip=secret_to_strip)
+        ev_metric = (
+            _sanitize_audit_str(ev.get("metric"), max_len=128, secret_to_strip=secret_to_strip)
+            if ev is not None
+            else None
+        )
+        metric = raw_metric or ev_metric or vk or "unknown"
+
+        raw_cur = _sanitize_audit_str(item.get("currency"), max_len=8, secret_to_strip=secret_to_strip)
+        currency = raw_cur if (raw_cur is not None and re.match(r"^[A-Z]{3}$", raw_cur)) else None
+
+        raw_val = item.get("value")
+        safe_val: Any
+        if raw_val is None or isinstance(raw_val, (bool, int)):
+            safe_val = raw_val
+        elif isinstance(raw_val, float):
+            safe_val = round(raw_val, 6) if math.isfinite(raw_val) else None
+        elif isinstance(raw_val, str):
+            s_val = _sanitize_audit_str(raw_val, max_len=128, secret_to_strip=secret_to_strip)
+            safe_val = s_val if s_val is not None else ("[REDACTED]" if raw_val.strip() else "")
+        else:
+            safe_val = None
+
+        is_cents = (
+            isinstance(safe_val, int)
+            and not isinstance(safe_val, bool)
+            and (currency is not None or bool(vk and vk.endswith("_cents")))
+        )
+        value_cents: int | None = safe_val if is_cents else None
+        value_float: float | None = (
+            float(safe_val)
+            if (not is_cents and isinstance(safe_val, (int, float)) and not isinstance(safe_val, bool))
+            else None
+        )
+
+        raw_unit = _sanitize_audit_str(item.get("unit"), max_len=32, secret_to_strip=secret_to_strip)
+        if raw_unit is not None:
+            unit: str | None = raw_unit
+        elif value_cents is not None:
+            unit = "cents"
+        elif vk and ("ratio" in vk or "rate" in vk):
+            unit = "ratio"
+        elif vk and "count" in vk:
+            unit = "count"
+        elif isinstance(safe_val, str):
+            unit = "text"
+        else:
+            unit = "none"
+
+        dim_key = _sanitize_audit_dimension_key(item.get("dimension_key"), secret_to_strip=secret_to_strip)
+        period = _sanitize_audit_str(item.get("period"), max_len=64, secret_to_strip=secret_to_strip)
+        if period is None and ev is not None and ev.get("from") and ev.get("to"):
+            period = _sanitize_audit_str(f"{ev['from']}..{ev['to']}", max_len=64)
+
+        raw_kind = str(item.get("kind") or "observed").strip()
+        kind = raw_kind if raw_kind in ("observed", "derived", "qualitative") else "observed"
+
+        projected.append(
+            {
+                "metric": metric,
+                "value_cents": value_cents,
+                "value_float": value_float,
+                "value": safe_val,
+                "kind": kind,
+                "currency": currency,
+                "unit": unit,
+                "dimension_key": dim_key,
+                "evidence_id": ev_id,
+                "value_key": vk,
+                "period": period,
+            }
+        )
+    return projected
+
+
+def _build_guardrail_audit(
+    *,
+    json_parse_fallback: bool = False,
+    missing_window_tool_stripped: bool = False,
+    missing_window_tool_intercepted: bool = False,
+    denied_short_circuit: bool = False,
+    budget_or_timeout_salvage: bool = False,
+    claims_repaired_count: int = 0,
+    claims_rejected_count: int = 0,
+    claims_backfilled_count: int = 0,
+    outcome_overridden: bool = False,
+    downgraded_to_partial: bool = False,
+    limitation_injected: bool = False,
+    summary_fallback: bool = False,
+    raw_outcome: str | None = None,
+    raw_reason_code: str | None = None,
+    raw_claims: list[dict[str, Any]] | None = None,
+    has_clarification: bool = False,
+) -> dict[str, Any]:
+    any_post_repair = bool(
+        json_parse_fallback
+        or budget_or_timeout_salvage
+        or claims_repaired_count > 0
+        or claims_rejected_count > 0
+        or claims_backfilled_count > 0
+        or outcome_overridden
+        or downgraded_to_partial
+        or limitation_injected
+        or summary_fallback
+    )
+    any_guardrail_intervention = bool(
+        any_post_repair
+        or missing_window_tool_stripped
+        or missing_window_tool_intercepted
+        or denied_short_circuit
+    )
+    return {
+        "skippable": True,
+        "audit_version": 1,
+        "interventions": {
+            "json_parse_fallback": bool(json_parse_fallback),
+            "missing_window_tool_stripped": bool(missing_window_tool_stripped),
+            "missing_window_tool_intercepted": bool(missing_window_tool_intercepted),
+            "denied_short_circuit": bool(denied_short_circuit),
+            "budget_or_timeout_salvage": bool(budget_or_timeout_salvage),
+            "claims_repaired_count": int(claims_repaired_count),
+            "claims_rejected_count": int(claims_rejected_count),
+            "claims_backfilled_count": int(claims_backfilled_count),
+            "outcome_overridden": bool(outcome_overridden),
+            "downgraded_to_partial": bool(downgraded_to_partial),
+            "limitation_injected": bool(limitation_injected),
+            "summary_fallback": bool(summary_fallback),
+            "any_post_repair": any_post_repair,
+            "any_guardrail_intervention": any_guardrail_intervention,
+        },
+        "raw_proposal": {
+            "outcome": raw_outcome,
+            "reason_code": raw_reason_code,
+            "claims": list(raw_claims) if raw_claims is not None else [],
+            "has_clarification": bool(has_clarification),
+        },
+    }
+
+
 def _metric_context_note(plan: RunPlanInput) -> str | None:
     """Expose the governed default metric resolution to the live model (aligned with rule_baseline)."""
     if plan.metric:
@@ -906,9 +1148,11 @@ class LiveModelAnalyticsRunner:
         config: LLMConfig | None = None,
         *,
         client: Any | None = None,
+        retry_backoff_seconds: float = 0.2,
     ) -> None:
         self._config = config
         self._client = client
+        self._retry_backoff_seconds = max(float(retry_backoff_seconds), 0.0)
 
     def _resolve_config_and_client(self) -> tuple[LLMConfig, Any]:
         cfg = self._config if self._config is not None else load_llm_config()
@@ -971,6 +1215,7 @@ class LiveModelAnalyticsRunner:
             clarification: dict[str, Any] | None,
             reason_code: str,
             verification: ClaimVerificationResult | None = None,
+            guardrail_audit: dict[str, Any] | None = None,
         ) -> LiveRunResult:
             return LiveRunResult(
                 request_id=plan.request_id,
@@ -1001,6 +1246,7 @@ class LiveModelAnalyticsRunner:
                 usage=_aggregate_run_usage(model_attempts, cfg),
                 timeline=timeline,
                 verification=verification,
+                guardrail_audit=guardrail_audit,
             )
 
         def _dispatch_tool(tool_name: str, raw_arguments: str, *, is_retry: bool = False) -> ToolInvocationResult:
@@ -1213,6 +1459,10 @@ class LiveModelAnalyticsRunner:
             {"role": "user", "content": "\n".join(context_lines)},
         ]
 
+        missing_window_tool_stripped = False
+        model_step_num = 0
+        max_retries = max(int(cfg.max_retries), 0)
+
         # Multi-step tool-calling loop strictly bounded by max_model_calls & run_timeout_ms
         while True:
             if plan.cancel_event is not None and plan.cancel_event.is_set():
@@ -1225,6 +1475,10 @@ class LiveModelAnalyticsRunner:
                     limitations=["Execution cancelled before completion."],
                     clarification=None,
                     reason_code="query_cancelled",
+                    guardrail_audit=_build_guardrail_audit(
+                        missing_window_tool_stripped=missing_window_tool_stripped,
+                        claims_backfilled_count=len(partial_claims),
+                    ),
                 )
 
             remaining_s = _remaining_run_seconds()
@@ -1238,6 +1492,11 @@ class LiveModelAnalyticsRunner:
                     limitations=["Run exceeded wall-clock timeout budget."],
                     clarification=None,
                     reason_code="timeout",
+                    guardrail_audit=_build_guardrail_audit(
+                        missing_window_tool_stripped=missing_window_tool_stripped,
+                        budget_or_timeout_salvage=bool(partial_claims),
+                        claims_backfilled_count=len(partial_claims),
+                    ),
                 )
 
             try:
@@ -1254,114 +1513,185 @@ class LiveModelAnalyticsRunner:
                     limitations=limitations,
                     clarification=None,
                     reason_code="budget_exhausted",
+                    guardrail_audit=_build_guardrail_audit(
+                        missing_window_tool_stripped=missing_window_tool_stripped,
+                        budget_or_timeout_salvage=True,
+                        claims_backfilled_count=len(partial_claims),
+                        limitation_injected=True,
+                    ),
                 )
 
-            m_idx = len(model_attempts) + 1
-            m_step_id = f"m{m_idx:02d}"
+            model_step_num += 1
+            m_step_id = f"m{model_step_num:02d}"
             obs_snapshot = list(observed_tool_tokens)
 
-            _emit("model_start", {"step_id": m_step_id, "attempt": 1, "model": cfg.model, "provider": cfg.provider})
-            _emit(
-                "thinking",
-                {
-                    "step_id": m_step_id,
-                    "attempt": 1,
-                    "message": f"Step {m_idx}: planning next governed analytics action with {cfg.model}.",
-                },
-            )
+            if time_window_missing:
+                missing_window_tool_stripped = True
 
-            t_m0 = time.monotonic()
-            call_timeout = max(min(cfg.timeout_seconds, remaining_s), 0.1)
-            request_kwargs: dict[str, Any] = {
-                "model": cfg.model,
-                "messages": messages,
-                "temperature": 0,
-                "timeout": call_timeout,
-                "extra_body": cfg.thinking_extra_body(),
-            }
-            if not time_window_missing:
-                request_kwargs["tools"] = GOVERNED_TOOL_SCHEMAS
-                request_kwargs["tool_choice"] = "auto"
-            try:
-                resp = client.chat.completions.create(**request_kwargs)
-            except (TimeoutError, APITimeoutError) as exc:
-                elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
-                safe_err = _sanitize_free_text(
-                    str(exc), fallback="Model request timed out.", secret_to_strip=cfg.api_key
-                )
-                ma = ModelAttemptRecord(
-                    step_id=m_step_id,
-                    attempt=1,
-                    status="timeout",
-                    observation_event_ids=obs_snapshot,
-                    action=None,
-                    usage=None,
-                    elapsed_ms=elapsed_m,
-                    error={"code": "MODEL_TIMEOUT", "message": safe_err, "retryable": True},
-                )
-                model_attempts.append(ma)
-                timeline.append(("model", len(model_attempts) - 1))
+            model_attempt_num = 1
+            resp: Any = None
+            elapsed_m = 0
+            while True:
                 _emit(
-                    "model_result",
+                    "model_start",
+                    {"step_id": m_step_id, "attempt": model_attempt_num, "model": cfg.model, "provider": cfg.provider},
+                )
+                step_msg = (
+                    f"Step {model_step_num}: planning next governed analytics action with {cfg.model}."
+                    if model_attempt_num == 1
+                    else f"Step {model_step_num} (retry {model_attempt_num}): retrying upstream model request with {cfg.model}."
+                )
+                _emit(
+                    "thinking",
                     {
                         "step_id": m_step_id,
-                        "attempt": 1,
-                        "status": "timeout",
-                        "action_kind": None,
-                        "elapsed_ms": elapsed_m,
-                        "usage": None,
+                        "attempt": model_attempt_num,
+                        "message": step_msg,
                     },
-                )
-                partial_claims = _synthesize_claims_from_evidence(committed_evidence)
-                return _make_live_result(
-                    execution_status="timeout",
-                    answer_outcome="partial" if partial_claims else None,
-                    summary="Upstream model request timed out.",
-                    claims=partial_claims,
-                    limitations=["Upstream model request timed out before final synthesis."],
-                    clarification=None,
-                    reason_code="timeout",
-                )
-            except (APIConnectionError, APIError, Exception) as exc:
-                elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
-                safe_err = _sanitize_free_text(
-                    str(exc), fallback="Upstream model invocation failed.", secret_to_strip=cfg.api_key
-                )
-                ma = ModelAttemptRecord(
-                    step_id=m_step_id,
-                    attempt=1,
-                    status="error",
-                    observation_event_ids=obs_snapshot,
-                    action=None,
-                    usage=None,
-                    elapsed_ms=elapsed_m,
-                    error={"code": "MODEL_API_ERROR", "message": safe_err, "retryable": True},
-                )
-                model_attempts.append(ma)
-                timeline.append(("model", len(model_attempts) - 1))
-                _emit(
-                    "model_result",
-                    {
-                        "step_id": m_step_id,
-                        "attempt": 1,
-                        "status": "error",
-                        "action_kind": None,
-                        "elapsed_ms": elapsed_m,
-                        "usage": None,
-                    },
-                )
-                partial_claims = _synthesize_claims_from_evidence(committed_evidence)
-                return _make_live_result(
-                    execution_status="failed",
-                    answer_outcome="partial" if partial_claims else None,
-                    summary=f"Upstream model request failed: {safe_err}",
-                    claims=partial_claims,
-                    limitations=["Upstream model request encountered an API error."],
-                    clarification=None,
-                    reason_code="model_api_error",
                 )
 
-            elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
+                t_m0 = time.monotonic()
+                call_timeout = min(cfg.timeout_seconds, remaining_s)
+                request_kwargs: dict[str, Any] = {
+                    "model": cfg.model,
+                    "messages": messages,
+                    "temperature": 0,
+                    "timeout": call_timeout,
+                    "extra_body": cfg.thinking_extra_body(),
+                }
+                if not time_window_missing:
+                    request_kwargs["tools"] = GOVERNED_TOOL_SCHEMAS
+                    request_kwargs["tool_choice"] = "auto"
+
+                try:
+                    resp = client.chat.completions.create(**request_kwargs)
+                    elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
+                    break
+                except MissingLLMConfigError:
+                    raise
+                except Exception as exc:
+                    elapsed_m = max(int((time.monotonic() - t_m0) * 1000), 0)
+                    att_status, err_code, retryable = _classify_upstream_error(exc)
+                    fallback_err = (
+                        "Model request timed out."
+                        if att_status == "timeout"
+                        else "Upstream model invocation failed."
+                    )
+                    safe_err = _sanitize_free_text(str(exc), fallback=fallback_err, secret_to_strip=cfg.api_key)
+                    ma = ModelAttemptRecord(
+                        step_id=m_step_id,
+                        attempt=model_attempt_num,
+                        status=att_status,
+                        observation_event_ids=obs_snapshot,
+                        action=None,
+                        usage=None,
+                        elapsed_ms=elapsed_m,
+                        error={"code": err_code, "message": safe_err, "retryable": retryable},
+                    )
+                    model_attempts.append(ma)
+                    timeline.append(("model", len(model_attempts) - 1))
+                    _emit(
+                        "model_result",
+                        {
+                            "step_id": m_step_id,
+                            "attempt": model_attempt_num,
+                            "status": att_status,
+                            "action_kind": None,
+                            "elapsed_ms": elapsed_m,
+                            "usage": None,
+                        },
+                    )
+
+                    budget_blocked_retry = False
+                    if retryable and model_attempt_num <= max_retries:
+                        if plan.cancel_event is not None and plan.cancel_event.is_set():
+                            partial_claims = _synthesize_claims_from_evidence(committed_evidence)
+                            return _make_live_result(
+                                execution_status="cancelled",
+                                answer_outcome="partial" if partial_claims else None,
+                                summary="Live model execution cancelled before retry.",
+                                claims=partial_claims,
+                                limitations=["Execution cancelled before upstream retry."],
+                                clarification=None,
+                                reason_code="query_cancelled",
+                                guardrail_audit=_build_guardrail_audit(
+                                    missing_window_tool_stripped=missing_window_tool_stripped,
+                                    claims_backfilled_count=len(partial_claims),
+                                ),
+                            )
+                        rem_before_wait = _remaining_run_seconds()
+                        if rem_before_wait > 0.0:
+                            if budget.model_attempts >= budget.policy.max_model_calls:
+                                budget_blocked_retry = True
+                            else:
+                                backoff_s = _compute_retry_backoff(
+                                    model_attempt_num,
+                                    rem_before_wait,
+                                    base_seconds=self._retry_backoff_seconds,
+                                )
+                                if _wait_retry_backoff(backoff_s, plan.cancel_event):
+                                    partial_claims = _synthesize_claims_from_evidence(committed_evidence)
+                                    return _make_live_result(
+                                        execution_status="cancelled",
+                                        answer_outcome="partial" if partial_claims else None,
+                                        summary="Live model execution cancelled during retry backoff.",
+                                        claims=partial_claims,
+                                        limitations=["Execution cancelled during upstream retry backoff."],
+                                        clarification=None,
+                                        reason_code="query_cancelled",
+                                        guardrail_audit=_build_guardrail_audit(
+                                            missing_window_tool_stripped=missing_window_tool_stripped,
+                                            claims_backfilled_count=len(partial_claims),
+                                        ),
+                                    )
+                                rem_after_wait = _remaining_run_seconds()
+                                if rem_after_wait > 0.0:
+                                    try:
+                                        budget.reserve_model_attempt()
+                                    except BudgetExceededError:
+                                        budget_blocked_retry = True
+                                    else:
+                                        remaining_s = rem_after_wait
+                                        model_attempt_num += 1
+                                        continue
+
+                    partial_claims = _synthesize_claims_from_evidence(committed_evidence)
+                    if att_status == "timeout":
+                        lims = ["Upstream model request timed out before final synthesis."]
+                        if budget_blocked_retry:
+                            lims.append("Model attempt budget exhausted before retry.")
+                        return _make_live_result(
+                            execution_status="timeout",
+                            answer_outcome="partial" if partial_claims else None,
+                            summary="Upstream model request timed out.",
+                            claims=partial_claims,
+                            limitations=lims,
+                            clarification=None,
+                            reason_code="timeout",
+                            guardrail_audit=_build_guardrail_audit(
+                                missing_window_tool_stripped=missing_window_tool_stripped,
+                                budget_or_timeout_salvage=bool(partial_claims),
+                                claims_backfilled_count=len(partial_claims),
+                            ),
+                        )
+                    lims = ["Upstream model request encountered an API error."]
+                    if budget_blocked_retry:
+                        lims.append("Model attempt budget exhausted before retry.")
+                    return _make_live_result(
+                        execution_status="failed",
+                        answer_outcome="partial" if partial_claims else None,
+                        summary=f"Upstream model request failed: {safe_err}",
+                        claims=partial_claims,
+                        limitations=lims,
+                        clarification=None,
+                        reason_code="model_api_error",
+                        guardrail_audit=_build_guardrail_audit(
+                            missing_window_tool_stripped=missing_window_tool_stripped,
+                            budget_or_timeout_salvage=bool(partial_claims),
+                            claims_backfilled_count=len(partial_claims),
+                        ),
+                    )
+
             usage_dict = _extract_usage_from_response(resp, cfg)
             raw_req_id = getattr(resp, "id", None)
             provider_req_id = str(raw_req_id).strip()[:128] if isinstance(raw_req_id, str) and raw_req_id.strip() else None
@@ -1383,6 +1713,12 @@ class LiveModelAnalyticsRunner:
                             "options": ["2026-03", "2026-03 vs 2026-02"],
                         },
                         reason_code="clarification_missing_period",
+                        guardrail_audit=_build_guardrail_audit(
+                            missing_window_tool_stripped=missing_window_tool_stripped,
+                            missing_window_tool_intercepted=True,
+                            outcome_overridden=True,
+                            limitation_injected=True,
+                        ),
                     )
                 # Build OpenAI-protocol assistant message for conversation history
                 assistant_tc_payload = [
@@ -1408,7 +1744,7 @@ class LiveModelAnalyticsRunner:
                 primary_action: dict[str, Any] | None = None
                 ma_record = ModelAttemptRecord(
                     step_id=m_step_id,
-                    attempt=1,
+                    attempt=model_attempt_num,
                     status="ok",
                     observation_event_ids=obs_snapshot,
                     action=None,
@@ -1420,6 +1756,77 @@ class LiveModelAnalyticsRunner:
                 )
                 model_attempts.append(ma_record)
                 timeline.append(("model", len(model_attempts) - 1))
+
+                def _emit_tool_attempt_start(
+                    s_id: str,
+                    tc_id: str,
+                    att_num: int,
+                    tool_nm: str,
+                    args_preview: dict[str, Any],
+                ) -> None:
+                    _emit(
+                        "tool_start",
+                        {
+                            "step_id": s_id,
+                            "tool_call_id": tc_id,
+                            "attempt": att_num,
+                            "tool_name": tool_nm,
+                            "args": args_preview,
+                        },
+                    )
+
+                def _emit_tool_attempt_result(
+                    s_id: str,
+                    tc_id: str,
+                    att_num: int,
+                    att_res: ToolInvocationResult,
+                    ev_ids: list[str],
+                ) -> None:
+                    err_code = (att_res.error or {}).get("code") if isinstance(att_res.error, dict) else None
+                    _emit(
+                        "tool_result",
+                        {
+                            "step_id": s_id,
+                            "tool_call_id": tc_id,
+                            "attempt": att_num,
+                            "tool_name": att_res.tool,
+                            "status": att_res.status,
+                            "code": err_code,
+                            "executed": att_res.executed,
+                            "elapsed_ms": att_res.elapsed_ms,
+                            "evidence_ids": ev_ids,
+                            "evidence": list(att_res.evidence),
+                            "summary": _summarize_tool_result(att_res),
+                            "error": att_res.error,
+                        },
+                    )
+
+                def _record_tool_evidence(att_res: ToolInvocationResult) -> list[str]:
+                    nonlocal succeeded_analytical, saw_incomplete_coverage
+                    ev_ids_local: list[str] = []
+                    if att_res.status == "ok" and att_res.executed is True:
+                        if att_res.tool in _ANALYTICAL_TOOLS:
+                            succeeded_analytical = True
+                        for ev in att_res.evidence:
+                            eid = str(ev["evidence_id"])
+                            committed_evidence[eid] = ev
+                            ev_ids_local.append(eid)
+                            cov = ev.get("coverage")
+                            vals = ev.get("values") or {}
+                            anoms = vals.get("data_quality_anomalies") or []
+                            if (cov and cov not in ("complete", "not_applicable")) or anoms:
+                                saw_incomplete_coverage = True
+                                miss = vals.get("missing_dates") or vals.get("current_missing_dates") or []
+                                if miss:
+                                    incomplete_notes.append(
+                                        f"Incomplete partition coverage detected ({len(miss)} missing dates: "
+                                        f"{miss[0]}..{miss[-1]}). Missing partitions are never zero-filled."
+                                    )
+                                elif anoms:
+                                    incomplete_notes.append(
+                                        f"Data quality anomalies detected: {', '.join(str(a) for a in anoms)}."
+                                    )
+                    return ev_ids_local
 
                 tool_budget_hit = False
                 for tc in tool_calls:
@@ -1441,29 +1848,28 @@ class LiveModelAnalyticsRunner:
                         for k, v in preview_args.items()
                         if isinstance(v, (str, int, float, bool, list)) and not scan_sensitive_leaks({k: v})
                     }
-                    _emit(
-                        "tool_start",
-                        {
-                            "step_id": step_id,
-                            "tool_call_id": tool_call_id,
-                            "attempt": 1,
-                            "tool_name": t_name,
-                            "args": safe_preview,
-                        },
-                    )
 
                     attempts: list[ToolAttemptRecord] = []
                     if plan.simulate_timeout_retry_step == step_num:
+                        _emit_tool_attempt_start(step_id, tool_call_id, 1, t_name, safe_preview)
                         timeout_res = _simulated_timeout_result(t_name, t_args_raw)
                         attempts.append(ToolAttemptRecord(attempt=1, result=timeout_res))
+                        _emit_tool_attempt_result(step_id, tool_call_id, 1, timeout_res, [])
                         if timeout_res.status == "timeout":
+                            _emit_tool_attempt_start(step_id, tool_call_id, 2, t_name, safe_preview)
                             res = _dispatch_tool(t_name, t_args_raw, is_retry=True)
                             attempts.append(ToolAttemptRecord(attempt=2, result=res))
+                            ev_ids_this_step = _record_tool_evidence(res)
+                            _emit_tool_attempt_result(step_id, tool_call_id, 2, res, ev_ids_this_step)
                         else:
                             res = timeout_res
                     else:
+                        _emit_tool_attempt_start(step_id, tool_call_id, 1, t_name, safe_preview)
                         res = _dispatch_tool(t_name, t_args_raw)
                         attempts.append(ToolAttemptRecord(attempt=1, result=res))
+                        ev_ids_this_step = _record_tool_evidence(res)
+                        _emit_tool_attempt_result(step_id, tool_call_id, 1, res, ev_ids_this_step)
+
                     tool_versions[res.tool] = res.tool_version
                     step_rec = StepRecord(
                         step_id=step_id,
@@ -1496,46 +1902,6 @@ class LiveModelAnalyticsRunner:
                             or ["cohort_net_sales@1", "cashflow_net_sales@1"]
                         )
 
-                    ev_ids_this_step: list[str] = []
-                    if res.status == "ok" and res.executed is True:
-                        if res.tool in _ANALYTICAL_TOOLS:
-                            succeeded_analytical = True
-                        for ev in res.evidence:
-                            eid = str(ev["evidence_id"])
-                            committed_evidence[eid] = ev
-                            ev_ids_this_step.append(eid)
-                            cov = ev.get("coverage")
-                            vals = ev.get("values") or {}
-                            anoms = vals.get("data_quality_anomalies") or []
-                            if (cov and cov not in ("complete", "not_applicable")) or anoms:
-                                saw_incomplete_coverage = True
-                                miss = vals.get("missing_dates") or vals.get("current_missing_dates") or []
-                                if miss:
-                                    incomplete_notes.append(
-                                        f"Incomplete partition coverage detected ({len(miss)} missing dates: "
-                                        f"{miss[0]}..{miss[-1]}). Missing partitions are never zero-filled."
-                                    )
-                                elif anoms:
-                                    incomplete_notes.append(
-                                        f"Data quality anomalies detected: {', '.join(str(a) for a in anoms)}."
-                                    )
-
-                    _emit(
-                        "tool_result",
-                        {
-                            "step_id": step_id,
-                            "tool_call_id": tool_call_id,
-                            "attempt": 1,
-                            "tool_name": res.tool,
-                            "status": res.status,
-                            "executed": res.executed,
-                            "elapsed_ms": res.elapsed_ms,
-                            "evidence_ids": ev_ids_this_step,
-                            "evidence": list(res.evidence),
-                            "summary": _summarize_tool_result(res),
-                            "error": res.error,
-                        },
-                    )
                     messages.append(
                         {
                             "role": "tool",
@@ -1548,7 +1914,7 @@ class LiveModelAnalyticsRunner:
                     "model_result",
                     {
                         "step_id": m_step_id,
-                        "attempt": 1,
+                        "attempt": model_attempt_num,
                         "status": "ok",
                         "action_kind": "tool",
                         "elapsed_ms": elapsed_m,
@@ -1566,6 +1932,10 @@ class LiveModelAnalyticsRunner:
                         limitations=["Access denied under current authorization scope."],
                         clarification=None,
                         reason_code="policy_denied",
+                        guardrail_audit=_build_guardrail_audit(
+                            missing_window_tool_stripped=missing_window_tool_stripped,
+                            denied_short_circuit=True,
+                        ),
                     )
 
                 if tool_budget_hit:
@@ -1580,7 +1950,16 @@ class LiveModelAnalyticsRunner:
 
             # Branch 2: Model returned final response (no tool_calls) -> deterministic verification & gating!
             raw_text = getattr(msg, "content", None) or ""
-            parsed_out = _extract_json_object(raw_text) or {}
+            parsed_raw = _extract_json_object(raw_text)
+            json_parse_fallback = parsed_raw is None
+            parsed_out = parsed_raw or {}
+
+            raw_outcome_val = _sanitize_audit_str(
+                parsed_out.get("answer_outcome"), max_len=64, secret_to_strip=cfg.api_key
+            )
+            raw_reason_val = _sanitize_audit_str(
+                parsed_out.get("reason_code"), max_len=64, secret_to_strip=cfg.api_key
+            )
 
             proposed_outcome = str(parsed_out.get("answer_outcome") or "answered").strip()
             if proposed_outcome not in ("answered", "clarification_required", "partial", "refused"):
@@ -1589,6 +1968,15 @@ class LiveModelAnalyticsRunner:
             raw_claims = parsed_out.get("claims") if isinstance(parsed_out.get("claims"), list) else []
             raw_lims = parsed_out.get("limitations") if isinstance(parsed_out.get("limitations"), list) else []
             raw_clar = parsed_out.get("clarification") if isinstance(parsed_out.get("clarification"), dict) else None
+            raw_has_clarification = bool(
+                isinstance(raw_clar, dict)
+                and str(raw_clar.get("question") or raw_clar.get("message") or "").strip()
+            )
+            raw_proposal_claims = _project_raw_proposal_claims(
+                raw_claims,
+                committed_evidence,
+                secret_to_strip=cfg.api_key,
+            )
 
             limitations: list[str] = []
             for lim in raw_lims:
@@ -1596,6 +1984,7 @@ class LiveModelAnalyticsRunner:
                     safe_lim = _sanitize_free_text(lim, fallback="", secret_to_strip=cfg.api_key)
                     if safe_lim and safe_lim not in limitations:
                         limitations.append(safe_lim)
+            model_limitation_count = len(limitations)
             for note in incomplete_notes:
                 if note not in limitations:
                     limitations.append(note)
@@ -1606,6 +1995,7 @@ class LiveModelAnalyticsRunner:
                 repair_from_evidence=True,
             )
             final_claims = list(verification.verified_claims)
+            claims_backfilled_count = 0
             final_outcome: Literal["answered", "clarification_required", "partial", "refused"] = proposed_outcome  # type: ignore[assignment]
             final_reason = proposed_reason
             final_clarification: dict[str, Any] | None = None
@@ -1682,12 +2072,22 @@ class LiveModelAnalyticsRunner:
                     # Deterministically backfill evidence-derived claims the model omitted (same-Run evidence only)
                     synth = _synthesize_claims_from_evidence(committed_evidence)
                     if synth:
+                        pre_backfill_count = len(final_claims)
                         if not final_claims:
                             recheck = verify_grounded_claims(synth, committed_evidence, repair_from_evidence=True)
-                            final_claims = recheck.verified_claims
-                            verification = recheck
+                            final_claims = list(recheck.verified_claims)
+                            verification = ClaimVerificationResult(
+                                verified_claims=list(recheck.verified_claims),
+                                rejected_claims=list(verification.rejected_claims) + list(recheck.rejected_claims),
+                                repaired_claims=list(verification.repaired_claims) + list(recheck.repaired_claims),
+                                accounting_identity_ok=(
+                                    verification.accounting_identity_ok and recheck.accounting_identity_ok
+                                ),
+                                issues=list(verification.issues) + list(recheck.issues),
+                            )
                         else:
                             final_claims = _merge_missing_evidence_claims(final_claims, synth)
+                        claims_backfilled_count = max(len(final_claims) - pre_backfill_count, 0)
 
                 if not verification.accounting_identity_ok:
                     final_outcome = "partial"
@@ -1723,12 +2123,33 @@ class LiveModelAnalyticsRunner:
             if verification.repaired_claims:
                 # Avoid leaving hallucinated numbers in prose summary after deterministic claim repair
                 safe_summary = fallback_summary
+                summary_fallback = True
             else:
                 safe_summary = _sanitize_free_text(
                     proposed_summary,
                     fallback=fallback_summary,
                     secret_to_strip=cfg.api_key,
                 )
+                summary_fallback = safe_summary == fallback_summary and (proposed_summary or "").strip() != fallback_summary
+
+            guardrail_audit = _build_guardrail_audit(
+                json_parse_fallback=json_parse_fallback,
+                missing_window_tool_stripped=missing_window_tool_stripped,
+                missing_window_tool_intercepted=False,
+                denied_short_circuit=False,
+                budget_or_timeout_salvage=False,
+                claims_repaired_count=len(verification.repaired_claims),
+                claims_rejected_count=len(verification.rejected_claims),
+                claims_backfilled_count=claims_backfilled_count,
+                outcome_overridden=(final_outcome != raw_outcome_val),
+                downgraded_to_partial=(final_outcome == "partial" and raw_outcome_val != "partial"),
+                limitation_injected=(len(limitations) > model_limitation_count),
+                summary_fallback=summary_fallback,
+                raw_outcome=raw_outcome_val,
+                raw_reason_code=raw_reason_val,
+                raw_claims=raw_proposal_claims,
+                has_clarification=raw_has_clarification,
+            )
 
             if final_outcome == "clarification_required":
                 action_obj: dict[str, Any] = {
@@ -1751,7 +2172,7 @@ class LiveModelAnalyticsRunner:
 
             ma_final = ModelAttemptRecord(
                 step_id=m_step_id,
-                attempt=1,
+                attempt=model_attempt_num,
                 status="ok",
                 observation_event_ids=obs_snapshot,
                 action=action_obj,
@@ -1767,7 +2188,7 @@ class LiveModelAnalyticsRunner:
                 "model_result",
                 {
                     "step_id": m_step_id,
-                    "attempt": 1,
+                    "attempt": model_attempt_num,
                     "status": "ok",
                     "action_kind": action_obj["kind"],
                     "elapsed_ms": elapsed_m,
@@ -1784,4 +2205,5 @@ class LiveModelAnalyticsRunner:
                 clarification=final_clarification,
                 reason_code=final_reason,
                 verification=verification,
+                guardrail_audit=guardrail_audit,
             )
