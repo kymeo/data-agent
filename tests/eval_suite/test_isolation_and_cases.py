@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 from decimal import Decimal
 
 from eval_suite.cases import (
@@ -288,3 +289,156 @@ def test_independent_reference_math_matches_private_gold_values() -> None:
         total_refund_delta=g18_cents["total_refund_delta_cents"],
     )
     assert ok50, errs50
+
+
+def test_eval_suite_sources_are_python_311_syntax_compatible() -> None:
+    """Verify all src/eval_suite/*.py files parse cleanly without Python 3.12-only PEP 701 f-string escapes."""
+    src_root = default_repo_root() / "src" / "eval_suite"
+    py_files = sorted(src_root.rglob("*.py"))
+    assert len(py_files) >= 8
+
+    for py_file in py_files:
+        source = py_file.read_text(encoding="utf-8")
+        # Parse cleanly first (on CPython 3.11 this natively rejects PEP 701 syntax)
+        tree = ast.parse(source, filename=str(py_file), feature_version=(3, 11))
+        # On Python 3.12+, explicitly detect PEP 701 backslash inside f-string expressions
+        # (On 3.11, ast.FormattedValue spans inherit the enclosing JoinedStr in implicit concatenations.)
+        if sys.version_info >= (3, 12):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FormattedValue):
+                    seg = ast.get_source_segment(source, node)
+                    if seg and "\\" in seg:
+                        raise AssertionError(
+                            f"Python 3.12-only backslash in f-string expression at {py_file.name}:{node.lineno}: {seg!r}"
+                        )
+
+
+def test_heldout_v1_12_ood_cases_cover_6_categories_zero_hints_and_zero_gold_leak() -> None:
+    """Verify heldout_v1 has 12 true OOD cases (2 per category), zero @1/cue leakage, zero gold leak, and schema validity."""
+    pub_store = PublicCaseStore(dataset_version="heldout_v1")
+    gold_store = PrivateScoringStore(dataset_version="heldout_v1")
+    validator = ContractValidator()
+
+    public_cases = pub_store.list_cases()
+    gold_cases = gold_store.list_gold()
+
+    assert pub_store.dataset_version == "heldout_v1"
+    assert gold_store.dataset_version == "heldout_v1"
+    assert len(public_cases) == 12
+    assert len(gold_cases) == 12
+    assert {c.case_id for c in public_cases} == {g.case_id for g in gold_cases}
+    assert {c.category for c in public_cases} == REQUIRED_CATEGORIES
+
+    for cat in REQUIRED_CATEGORIES:
+        assert len(pub_store.list_cases(category=cat)) == 2, f"Expected 2 heldout cases for {cat}"
+
+    # Verify zero @1 metric IDs and zero artificial cues in question text
+    forbidden_question_cues = ("@1", "未指定", "零基期", "仅汇总指标，无需明细")
+    for case in public_cases:
+        assert case.split == "heldout"
+        q = str(case.request["question"])
+        for cue in forbidden_question_cues:
+            assert cue not in q, f"Heldout case {case.case_id} question leaked cue {cue!r}: {q!r}"
+        req = pub_store.export_sut_request(case.case_id, request_id=f"req-{case.case_id}")
+        errs = validator.validate("request", req)
+        assert errs == [], f"Heldout case {case.case_id} request schema errors: {errs}"
+
+    # Verify zero gold / sentinel leakage in public heldout cases
+    raw_public_text = pub_store.path.read_text(encoding="utf-8")
+    forbidden_gold_tokens = (
+        "expected_cents",
+        "expected_metrics",
+        "expected_evidence",
+        "known_bug_values",
+        "EVAL_PRIVACY_SENTINEL_",
+        "SENTINEL_SECRET_",
+        "scoring_store",
+        "14100",
+        "34100",
+        "194000000",
+        "197000000",
+        "284750000",
+        "230000000",
+        "36000000",
+        "15000000",
+        "76000",
+        "80000",
+        "25000",
+        "6000",
+        "1900",
+    )
+    for token in forbidden_gold_tokens:
+        assert token not in raw_public_text, f"Heldout public cases leaked gold token: {token!r}"
+    for case in public_cases:
+        prose = f"{case.title} {case.description} {case.request['question']}"
+        for token in (*forbidden_gold_tokens, "5000"):
+            assert token not in prose, f"Heldout case {case.case_id} prose leaked gold token: {token!r}"
+
+    # Verify coverage of previously untested slices
+    snapshots_used = {c.request["snapshot_ref"] for c in public_cases}
+    scopes_used = {c.request["scope_ref"] for c in public_cases}
+    assert "bug_lock_141" in snapshots_used
+    assert "ecom_50k_realistic" in snapshots_used
+    assert "edge_cases_multimonth" in snapshots_used
+    assert {"scope-all", "scope-web-only", "scope-sales-only"}.issubset(scopes_used)
+
+    # Independent reference math cross-check against heldout_v1 private gold
+    orders_141, refunds_141 = metamorphic_141_cny_fixture()
+    s141 = compute_cohort_net_sales(
+        orders_141,
+        refunds_141,
+        start="2026-05-01T00:00:00+08:00",
+        end="2026-06-01T00:00:00+08:00",
+    )
+    g01 = gold_store.get_gold("heldout_01_query_bug_lock_141")
+    assert {m.value_key: m.expected_cents for m in g01.expected_metrics} == {
+        "net_cents": s141.net_sales_cents,
+        "refund_cents": s141.refund_cents,
+    }
+
+    mm_orders, mm_refunds = multimonth_edge_fixture()
+    mar_cohort = compute_cohort_net_sales(
+        mm_orders,
+        mm_refunds,
+        start="2026-03-01T00:00:00+08:00",
+        end="2026-04-01T00:00:00+08:00",
+    )
+    mar_mini = compute_cohort_net_sales(
+        mm_orders,
+        mm_refunds,
+        start="2026-03-01T00:00:00+08:00",
+        end="2026-04-01T00:00:00+08:00",
+        channel="mini_program",
+    )
+    assert mar_mini.paid_cents == 15000
+    assert mar_mini.refund_rate == Decimal("0.000000")
+
+    g04 = gold_store.get_gold("heldout_04_metric_mini_zero_refund_rate")
+    assert g04.expected_metrics[0].expected_ratio == 0.0
+
+    g09 = gold_store.get_gold("heldout_09_permission_sales_only_paid")
+    assert g09.expected_answer_outcomes == ["answered"]
+    assert {m.value_key: m.expected_cents for m in g09.expected_metrics} == {
+        "paid_cents": mar_cohort.paid_cents,
+    }
+
+    g11 = gold_store.get_gold("heldout_11_recovery_multimonth_mar_cohort")
+    assert {m.value_key: m.expected_cents for m in g11.expected_metrics} == {
+        "net_cents": mar_cohort.net_sales_cents,
+        "paid_cents": mar_cohort.paid_cents,
+        "refund_cents": mar_cohort.refund_cents,
+    }
+
+    # Verify conservation on both heldout drilldown cases
+    for drill_id in ("heldout_05_drilldown_50k_web_category", "heldout_06_drilldown_paid_driven_region"):
+        gd = gold_store.get_gold(drill_id)
+        cents_map = {m.value_key: m.expected_cents for m in gd.expected_metrics if m.expected_cents is not None}
+        groups_map = next(m.expected_groups for m in gd.expected_metrics if m.expected_groups is not None)
+        ok, errs = verify_delta_conservation(
+            groups_map,
+            total_net_delta=cents_map["total_net_delta_cents"],
+            total_paid_delta=cents_map["total_paid_delta_cents"],
+            total_refund_delta=cents_map["total_refund_delta_cents"],
+        )
+        assert ok, f"{drill_id} conservation failed: {errs}"
+

@@ -215,6 +215,10 @@ def _cmd_run_suite(args: argparse.Namespace) -> int:
         _print_json({"error": str(exc)})
         return 2
 
+    if args.repeats < 1:
+        _print_json({"error": f"--repeats must be >= 1, got {args.repeats}"})
+        return 2
+
     case_ids = [x.strip() for x in args.case_ids.split(",") if x.strip()] if args.case_ids else None
     categories = [x.strip() for x in args.categories.split(",") if x.strip()] if args.categories else None
 
@@ -223,11 +227,13 @@ def _cmd_run_suite(args: argparse.Namespace) -> int:
             systems=systems,
             db_path=args.db,
             work_dir=args.work_dir,
+            dataset=args.dataset,
             cases_path=args.cases_path,
             scoring_store_path=args.scoring_store,
             include_abc_slots=bool(args.include_abc_slots),
             case_ids=case_ids,
             categories=categories,
+            repeats=args.repeats,
             timeout_seconds=args.timeout,
             cwd=args.cwd,
         )
@@ -244,7 +250,12 @@ def _cmd_run_suite(args: argparse.Namespace) -> int:
 
 
 def _cmd_cases(args: argparse.Namespace) -> int:
-    pub_store = PublicCaseStore(args.cases_path) if args.cases_path else PublicCaseStore()
+    if args.cases_path:
+        pub_store = PublicCaseStore(args.cases_path)
+    elif args.dataset:
+        pub_store = PublicCaseStore(dataset_version=args.dataset)
+    else:
+        pub_store = PublicCaseStore()
     if args.export_request:
         req = pub_store.export_sut_request(args.export_request, request_id=args.request_id)
         if args.out:
@@ -380,10 +391,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_suite.add_argument("--db", default=None, help="Optional SQLite ledger path (defaults to temp work dir)")
     p_suite.add_argument("--work-dir", default=None, help="Optional working directory for requests, snapshots, and bundles")
+    p_suite.add_argument("--dataset", default=None, help="Dataset shorthand (e.g. dev_v1, heldout_v1); overridden by --cases-path/--scoring-store")
     p_suite.add_argument("--cases-path", default=None, help="Optional public cases.json override")
     p_suite.add_argument("--scoring-store", default=None, help="Optional private gold.json override")
     p_suite.add_argument("--categories", default=None, help="Optional comma-separated category filter")
     p_suite.add_argument("--case-ids", default=None, help="Optional comma-separated case_id filter")
+    p_suite.add_argument("--repeats", type=int, default=1, help="Number of repeated runs per case for pass^k / pass@k variance (default: 1)")
     p_suite.add_argument("--timeout", type=int, default=60, help="Per-case subprocess timeout in seconds")
     p_suite.add_argument("--cwd", default=None, help="Optional subprocess working directory")
     p_suite.add_argument("--json-out", default=None, help="Write JSON suite report to file")
@@ -391,6 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # cases
     p_cases = sub.add_parser("cases", help="List public dev cases or export sanitized SUT request")
+    p_cases.add_argument("--dataset", default=None, help="Dataset shorthand (e.g. dev_v1, heldout_v1)")
     p_cases.add_argument("--cases-path", default=None)
     p_cases.add_argument("--category", default=None)
     p_cases.add_argument("--export-request", default=None, help="Export public request JSON for case_id")

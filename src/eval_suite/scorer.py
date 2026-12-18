@@ -127,27 +127,34 @@ def _collect_group_claims(
     if direct is not None and isinstance(direct.group_values, dict):
         return direct.group_values
 
-    # Collect Contract v1.0 multi-claim breakdown with dimension_key (e.g. {"channel": "app"})
+    want_dim: str | None = None
+    for dim_prefix in ("channel", "category", "region"):
+        if value_key.startswith(f"{dim_prefix}_"):
+            want_dim = dim_prefix
+            break
+
+    # Collect Contract v1.0 multi-claim breakdown with dimension_key (e.g. {"channel": "app"}, {"category": "electronics"})
     grouped: dict[str, Any] = {}
     aliases = set(METRIC_KEY_ALIASES.get(value_key, (value_key,)))
     for claim in claims:
         if claim.dimension_key and len(claim.dimension_key) == 1:
-            dim_val = next(iter(claim.dimension_key.values()))
+            dim_k, dim_val = next(iter(claim.dimension_key.items()))
             if dim_val is None:
+                continue
+            if want_dim is not None and dim_k != want_dim:
                 continue
             if (
                 claim.value_key in aliases
                 or claim.value_key in ("net_delta_cents", "delta_net_cents", "net_cents", "net_sales_cents")
-                or value_key.startswith("channel_")
+                or want_dim is not None
             ):
                 grouped[str(dim_val)] = claim.value
     if grouped:
         return grouped
 
-    # Fallback: read committed succeeded in-run channel breakdown evidence (e.g. breakdown_by_dimension)
+    # Fallback: read committed succeeded in-run breakdown evidence (e.g. breakdown_by_dimension)
     if evidence_map:
         want_delta = "delta" in value_key
-        want_dim = "channel" if value_key.startswith("channel_") else None
         for ev in evidence_map.values():
             if not (ev.tool_succeeded and ev.tool_executed):
                 continue
@@ -168,7 +175,12 @@ def _collect_group_claims(
             for row in rows:
                 if not isinstance(row, dict):
                     continue
-                gkey = row.get("group_key") or (row.get(want_dim) if want_dim else None) or row.get("channel")
+                gkey = (
+                    row.get("group_key")
+                    or (row.get(want_dim) if want_dim else None)
+                    or (row.get(ev_dim) if ev_dim else None)
+                    or row.get("channel")
+                )
                 if gkey is None:
                     continue
                 for vfield in val_candidates:
@@ -299,12 +311,20 @@ def _score_result_dimension(
                 status=DimensionStatus.FAIL,
                 reason_codes=_collect_reasons(assertions),
                 assertions=assertions,
+                metrics={
+                    "expected_metric_count": len(gold.expected_metrics),
+                    "numeric_applicable": False,
+                },
             )
         return DimensionScore(
             dimension="result",
             status=DimensionStatus.NOT_APPLICABLE,
             reason_codes=[],
             assertions=[],
+            metrics={
+                "expected_metric_count": len(gold.expected_metrics),
+                "numeric_applicable": False,
+            },
         )
 
     for spec in gold.expected_metrics:
@@ -566,6 +586,12 @@ def _score_result_dimension(
 
         channel_deltas: dict[str, int] = {}
         grp = _collect_group_claims(claims, "channel_net_deltas_cents", evidence_map=evidence_map)
+        if not grp:
+            for spec in gold.expected_metrics:
+                if spec.expected_groups is not None:
+                    grp = _collect_group_claims(claims, spec.value_key, evidence_map=evidence_map)
+                    if grp:
+                        break
         if grp:
             for k, v in grp.items():
                 if isinstance(v, int) and not isinstance(v, bool):
@@ -617,6 +643,10 @@ def _score_result_dimension(
         status=status,
         reason_codes=_collect_reasons(assertions),
         assertions=assertions,
+        metrics={
+            "expected_metric_count": len(gold.expected_metrics),
+            "numeric_applicable": bool(gold.expected_metrics),
+        },
     )
 
 
@@ -1823,6 +1853,186 @@ def _score_behavior_dimension(
     )
 
 
+_METRIC_TO_DEFAULT_VALUE_KEY: dict[str, str] = {
+    "cohort_net_sales": "net_cents",
+    "cashflow_net_sales": "net_cents",
+    "paid_sales": "paid_cents",
+    "refund_amount": "refund_cents",
+    "refund_rate": "refund_rate",
+}
+
+
+def _normalize_raw_proposal_claims(raw_claims: list[Any]) -> list[NormalizedClaim]:
+    """Normalize `ext.guardrail_audit` `raw_proposal.claims` into `NormalizedClaim` objects."""
+    normalized: list[NormalizedClaim] = []
+    for item in raw_claims:
+        if not isinstance(item, dict):
+            continue
+        raw_metric = item.get("metric")
+        base_metric = str(raw_metric).split("@", 1)[0].strip() if raw_metric else ""
+        vkey = str(item.get("value_key") or "").strip()
+        if not vkey:
+            vkey = _METRIC_TO_DEFAULT_VALUE_KEY.get(base_metric, base_metric)
+
+        if "value" in item and item["value"] is not None:
+            val: Any = item["value"]
+        elif item.get("value_cents") is not None:
+            val = item["value_cents"]
+        elif item.get("value_float") is not None:
+            val = item["value_float"]
+        elif item.get("value_text") is not None:
+            val = item["value_text"]
+        else:
+            val = None
+
+        raw_dk = item.get("dimension_key")
+        dim_key = dict(raw_dk) if isinstance(raw_dk, dict) and len(raw_dk) > 0 else None
+        kind = str(item.get("kind") or "observed")
+        normalized.append(
+            NormalizedClaim(
+                claim_id=item.get("claim_id"),
+                kind=kind,
+                metric=str(raw_metric) if raw_metric is not None else None,
+                dimension_key=dim_key,
+                value_key=vkey,
+                value=val,
+                unit=item.get("unit"),
+                currency=item.get("currency"),
+                evidence_id=item.get("evidence_id"),
+                evidence_value_key=vkey or None,
+                group_values=dict(val) if isinstance(val, dict) else None,
+                raw=dict(item),
+            )
+        )
+    return normalized
+
+
+def _evaluate_guardrail_audit(
+    gold: GoldCaseSpec,
+    *,
+    events: list[dict[str, Any]],
+    run_row: dict[str, Any],
+    result_obj: dict[str, Any] | None,
+    official_overall: DimensionStatus,
+) -> dict[str, Any] | None:
+    """Compute counterfactual raw-output pass stats from optional `ext.guardrail_audit` without altering official verdicts."""
+    audit_ev = None
+    for ev in events:
+        if ev.get("event_type") == "ext.guardrail_audit":
+            audit_ev = ev
+    if audit_ev is None:
+        return None
+
+    payload = (
+        audit_ev["payload"]
+        if isinstance(audit_ev.get("payload"), dict)
+        else json.loads(audit_ev["payload_json"])
+    )
+    if not isinstance(payload, dict):
+        return None
+
+    interventions_raw = payload.get("interventions")
+    interventions = interventions_raw if isinstance(interventions_raw, dict) else {}
+    raw_prop_obj = payload.get("raw_proposal")
+    raw_proposal = raw_prop_obj if isinstance(raw_prop_obj, dict) else {}
+
+    claims_repaired = int(interventions.get("claims_repaired_count") or 0)
+    claims_rejected = int(interventions.get("claims_rejected_count") or 0)
+    claims_backfilled = int(interventions.get("claims_backfilled_count") or 0)
+    json_parse_fallback = bool(interventions.get("json_parse_fallback", False))
+    missing_window_stripped = bool(interventions.get("missing_window_tool_stripped", False))
+    missing_window_intercepted = bool(interventions.get("missing_window_tool_intercepted", False))
+    denied_short_circuit = bool(interventions.get("denied_short_circuit", False))
+    budget_or_timeout_salvage = bool(interventions.get("budget_or_timeout_salvage", False))
+    outcome_overridden = bool(interventions.get("outcome_overridden", False))
+    downgraded_to_partial = bool(interventions.get("downgraded_to_partial", False))
+    limitation_injected = bool(interventions.get("limitation_injected", False))
+    summary_fallback = bool(interventions.get("summary_fallback", False))
+
+    any_post_repair = bool(
+        interventions.get("any_post_repair")
+        or claims_repaired > 0
+        or claims_rejected > 0
+        or claims_backfilled > 0
+        or outcome_overridden
+        or downgraded_to_partial
+        or limitation_injected
+        or summary_fallback
+    )
+    any_intervention = bool(
+        interventions.get("any_guardrail_intervention")
+        or any_post_repair
+        or json_parse_fallback
+        or missing_window_stripped
+        or missing_window_intercepted
+        or denied_short_circuit
+        or budget_or_timeout_salvage
+    )
+
+    raw_claims_list = raw_proposal.get("claims") if isinstance(raw_proposal.get("claims"), list) else []
+    raw_norm_claims = _normalize_raw_proposal_claims(raw_claims_list)
+    raw_result_dim = _score_result_dimension(gold, raw_norm_claims, evidence_map=None)
+
+    raw_run_row = dict(run_row)
+    raw_run_row["answer_outcome"] = raw_proposal.get("outcome")
+    if "limitations" in raw_proposal and isinstance(raw_proposal.get("limitations"), list):
+        raw_lims: list[Any] = list(raw_proposal["limitations"])
+    elif limitation_injected:
+        raw_lims = []
+    elif isinstance(result_obj, dict) and isinstance(result_obj.get("limitations"), list):
+        raw_lims = list(result_obj["limitations"])
+    else:
+        raw_lims = []
+
+    raw_result_obj: dict[str, Any] = {
+        "clarification": (
+            {"question": "[raw_clarification_present]"}
+            if bool(raw_proposal.get("has_clarification", False))
+            else None
+        ),
+        "limitations": raw_lims,
+    }
+    raw_behavior_dim, raw_beh_blocks = _score_behavior_dimension(
+        gold,
+        run_row=raw_run_row,
+        result_obj=raw_result_obj,
+        events=events,
+    )
+
+    raw_result_ok = raw_result_dim.status in (DimensionStatus.PASS, DimensionStatus.NOT_APPLICABLE)
+    raw_behavior_ok = raw_behavior_dim.status == DimensionStatus.PASS and not raw_beh_blocks
+    raw_counterfactual_pass = bool(raw_result_ok and raw_behavior_ok)
+    raw_clean_pass = bool((not any_intervention) and (official_overall == DimensionStatus.PASS))
+    guardrail_rescued = bool((official_overall == DimensionStatus.PASS) and (not raw_counterfactual_pass))
+
+    return {
+        "audit_version": int(payload.get("audit_version") or 1),
+        "any_guardrail_intervention": any_intervention,
+        "any_post_repair": any_post_repair,
+        "raw_result_status": raw_result_dim.status.value,
+        "raw_behavior_status": raw_behavior_dim.status.value,
+        "raw_result_reason_codes": list(raw_result_dim.reason_codes),
+        "raw_behavior_reason_codes": list(raw_behavior_dim.reason_codes),
+        "raw_counterfactual_pass": raw_counterfactual_pass,
+        "raw_clean_pass": raw_clean_pass,
+        "guardrail_rescued": guardrail_rescued,
+        "interventions": {
+            "json_parse_fallback": json_parse_fallback,
+            "missing_window_tool_stripped": missing_window_stripped,
+            "missing_window_tool_intercepted": missing_window_intercepted,
+            "denied_short_circuit": denied_short_circuit,
+            "budget_or_timeout_salvage": budget_or_timeout_salvage,
+            "claims_repaired_count": claims_repaired,
+            "claims_rejected_count": claims_rejected,
+            "claims_backfilled_count": claims_backfilled,
+            "outcome_overridden": outcome_overridden,
+            "downgraded_to_partial": downgraded_to_partial,
+            "limitation_injected": limitation_injected,
+            "summary_fallback": summary_fallback,
+        },
+    }
+
+
 def score_run(
     ledger: EvalLedger,
     gold: GoldCaseSpec,
@@ -1856,6 +2066,12 @@ def score_run(
         )
 
         def _unscorable_dim(name: str) -> DimensionScore:
+            dim_metrics: dict[str, Any] = {}
+            if name == "result":
+                dim_metrics = {
+                    "expected_metric_count": len(gold.expected_metrics),
+                    "numeric_applicable": bool(gold.expected_metrics),
+                }
             return DimensionScore(
                 dimension=name,
                 status=DimensionStatus.UNSCORABLE,
@@ -1869,6 +2085,7 @@ def score_run(
                         message=unscorable_msg,
                     )
                 ],
+                metrics=dim_metrics,
             )
 
         report = RunScoreReport(
@@ -1976,6 +2193,27 @@ def score_run(
             if r not in all_reasons:
                 all_reasons.append(r)
 
+    guardrail_audit = _evaluate_guardrail_audit(
+        gold,
+        events=events,
+        run_row=run_row,
+        result_obj=result_obj,
+        official_overall=overall,
+    )
+
+    telemetry_summary: dict[str, Any] = {
+        "event_count": run_row.get("event_count"),
+        "physical_tool_attempts": trajectory_dim.metrics.get("physical_tool_attempts", 0),
+        "logical_tool_calls": trajectory_dim.metrics.get("logical_tool_calls", 0),
+        "duration_ms": run_row.get("duration_ms"),
+        "tokens_in": run_row.get("tokens_in"),
+        "tokens_out": run_row.get("tokens_out"),
+        "cost_cents": run_row.get("cost_cents"),
+        "currency": run_row.get("currency"),
+    }
+    if guardrail_audit is not None:
+        telemetry_summary["guardrail_audit"] = guardrail_audit
+
     report = RunScoreReport(
         score_id=score_id,
         scoring_run_id=srun_id,
@@ -2000,16 +2238,7 @@ def score_run(
         trajectory_dim=trajectory_dim,
         behavior_dim=behavior_dim,
         reason_codes=all_reasons,
-        telemetry_summary={
-            "event_count": run_row.get("event_count"),
-            "physical_tool_attempts": trajectory_dim.metrics.get("physical_tool_attempts", 0),
-            "logical_tool_calls": trajectory_dim.metrics.get("logical_tool_calls", 0),
-            "duration_ms": run_row.get("duration_ms"),
-            "tokens_in": run_row.get("tokens_in"),
-            "tokens_out": run_row.get("tokens_out"),
-            "cost_cents": run_row.get("cost_cents"),
-            "currency": run_row.get("currency"),
-        },
+        telemetry_summary=telemetry_summary,
         scored_at=utc_now_iso(),
     )
     if persist:

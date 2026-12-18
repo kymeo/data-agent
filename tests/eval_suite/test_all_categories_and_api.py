@@ -676,3 +676,380 @@ def test_skippable_ext_event_allowed_and_readonly_fastapi_endpoints(tmp_path: Pa
             assert r_q.json()["count"] == 0
 
     anyio.run(_check_api)
+
+
+def test_result_dim_numeric_applicability_and_non_channel_group_fallback(tmp_path: Path) -> None:
+    """Verify result_dim.metrics records expected_metric_count/numeric_applicable and category/region group fallback works."""
+    ledger = EvalLedger(tmp_path / "eval_num.sqlite3")
+    store = PrivateScoringStore()
+
+    # 1. Numeric case (case_01) -> expected_metric_count=1, numeric_applicable=True
+    g01 = store.get_gold("case_01_query_145_canonical")
+    b01 = make_v1_bundle(tmp_path / "b01", run_id="run-num-01", net_cents=14500)
+    assert ingest_bundle(ledger, b01, experiment_id="exp_num", case_id=g01.case_id).scoreable is True
+    r01 = score_run(ledger, g01, run_id="run-num-01")
+    assert r01.result_dim.metrics["expected_metric_count"] == 1
+    assert r01.result_dim.metrics["numeric_applicable"] is True
+
+    # 2. Non-answer case with clean empty claims (case_07) -> expected_metric_count=0, numeric_applicable=False
+    g07 = store.get_gold("case_07_ambiguity_clarification")
+    b07_ok = make_v1_bundle(
+        tmp_path / "b07_ok",
+        run_id="run-num-07-ok",
+        answer_outcome="clarification_required",
+        claims_override=[],
+        clarification={"question": "请确认口径", "ambiguity_reason": "metric", "options": ["cohort", "cashflow"]},
+    )
+    assert ingest_bundle(ledger, b07_ok, experiment_id="exp_num", case_id=g07.case_id).scoreable is True
+    r07_ok = score_run(ledger, g07, run_id="run-num-07-ok")
+    assert r07_ok.result_dim.status == DimensionStatus.NOT_APPLICABLE
+    assert r07_ok.result_dim.metrics["expected_metric_count"] == 0
+    assert r07_ok.result_dim.metrics["numeric_applicable"] is False
+
+    # 3. Non-answer case with fabricated numeric claim -> result_dim=FAIL, STILL numeric_applicable=False!
+    b07_fab = make_v1_bundle(
+        tmp_path / "b07_fab",
+        run_id="run-num-07-fab",
+        answer_outcome="clarification_required",
+        net_cents=14500,
+        clarification={"question": "请确认口径", "ambiguity_reason": "metric", "options": ["cohort", "cashflow"]},
+    )
+    assert ingest_bundle(ledger, b07_fab, experiment_id="exp_num", case_id=g07.case_id).scoreable is True
+    r07_fab = score_run(ledger, g07, run_id="run-num-07-fab")
+    assert r07_fab.result_dim.status == DimensionStatus.FAIL
+    assert r07_fab.result_dim.metrics["expected_metric_count"] == 0
+    assert r07_fab.result_dim.metrics["numeric_applicable"] is False
+
+    # 4. Non-channel (category) group fallback from inspect_breakdown evidence + conservation
+    g_cat = GoldCaseSpec(
+        case_id="inline_category_drilldown",
+        category="multi_step_drilldown",
+        family="category_conservation_check",
+        expected_metrics=[
+            ExpectedMetricSpec(value_key="total_net_delta_cents", expected_cents=-15000000, currency="CNY"),
+            ExpectedMetricSpec(value_key="total_paid_delta_cents", expected_cents=-15000000, currency="CNY"),
+            ExpectedMetricSpec(value_key="total_refund_delta_cents", expected_cents=0, currency="CNY"),
+            ExpectedMetricSpec(
+                value_key="category_net_deltas_cents",
+                currency="CNY",
+                expected_groups={"electronics": -15000000, "home": 0, "apparel": 0},
+            ),
+        ],
+        conservation={
+            "total_net_delta_key": "total_net_delta_cents",
+            "total_paid_delta_key": "total_paid_delta_cents",
+            "total_refund_delta_key": "total_refund_delta_cents",
+            "channel_delta_keys": ["electronics_net_delta_cents", "home_net_delta_cents", "apparel_net_delta_cents"],
+        },
+        trajectory=TrajectoryConstraintSpec(
+            required_tool_groups=[["inspect_breakdown"]],
+            required_checks=["check_coverage"],
+            expected_snapshot_ref="ecom_50k_realistic",
+            max_physical_attempts=8,
+            min_physical_attempts=1,
+        ),
+    )
+    b_cat = make_v1_bundle(
+        tmp_path / "b_cat",
+        run_id="run-cat-01",
+        snapshot_ref="ecom_50k_realistic",
+        from_date="2026-03-01",
+        to_date="2026-04-01",
+        extra_tool_steps=[
+            {
+                "step_id": "st03",
+                "tool_call_id": "tc03",
+                "tool_name": "breakdown_by_dimension",
+                "args": {"dimension": "category", "from": "2026-03-01", "to": "2026-04-01"},
+                "ev_builder": lambda eid, sid: make_evidence(
+                    evidence_id="ev_cat",
+                    run_id="run-cat-01",
+                    origin_event_id=eid,
+                    origin_span_id=sid,
+                    tool_name="breakdown_by_dimension",
+                    values={
+                        "dimension": "category",
+                        "total_net_delta_cents": -15000000,
+                        "total_paid_delta_cents": -15000000,
+                        "total_refund_delta_cents": 0,
+                        "groups": [
+                            {"group_key": "electronics", "delta_net_cents": -15000000},
+                            {"group_key": "home", "delta_net_cents": 0},
+                            {"group_key": "apparel", "delta_net_cents": 0},
+                        ],
+                    },
+                    from_date="2026-03-01",
+                    to_date="2026-04-01",
+                    dimensions=["category"],
+                ),
+            }
+        ],
+        claims_override=[
+            {
+                "claim_id": "c_nd",
+                "kind": "observed",
+                "metric": "cohort_net_sales",
+                "dimension_key": None,
+                "evidence_id": "ev_cat",
+                "value_key": "total_net_delta_cents",
+                "value": -15000000,
+                "unit": "cents",
+                "currency": "CNY",
+                "from": "2026-03-01",
+                "to": "2026-04-01",
+                "timezone": "Asia/Shanghai",
+            },
+            {
+                "claim_id": "c_pd",
+                "kind": "observed",
+                "metric": "cohort_net_sales",
+                "dimension_key": None,
+                "evidence_id": "ev_cat",
+                "value_key": "total_paid_delta_cents",
+                "value": -15000000,
+                "unit": "cents",
+                "currency": "CNY",
+                "from": "2026-03-01",
+                "to": "2026-04-01",
+                "timezone": "Asia/Shanghai",
+            },
+            {
+                "claim_id": "c_rd",
+                "kind": "observed",
+                "metric": "cohort_net_sales",
+                "dimension_key": None,
+                "evidence_id": "ev_cat",
+                "value_key": "total_refund_delta_cents",
+                "value": 0,
+                "unit": "cents",
+                "currency": "CNY",
+                "from": "2026-03-01",
+                "to": "2026-04-01",
+                "timezone": "Asia/Shanghai",
+            },
+        ],
+    )
+    out_cat = ingest_bundle(ledger, b_cat, experiment_id="exp_cat", case_id=g_cat.case_id)
+    assert out_cat.scoreable is True, out_cat.diagnostics
+    r_cat = score_run(ledger, g_cat, run_id="run-cat-01")
+    assert r_cat.overall_status == DimensionStatus.PASS, r_cat.reason_codes
+    assert r_cat.result_dim.status == DimensionStatus.PASS
+
+
+def _inject_ext_guardrail_audit(
+    src_bundle: Path,
+    dest_bundle: Path,
+    *,
+    run_id: str,
+    audit_payload: dict,
+) -> Path:
+    evs = [json.loads(line) for line in (src_bundle / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    res = json.loads((src_bundle / "result.json").read_text(encoding="utf-8"))
+    term = evs[-1]
+    new_evs = []
+    for e in evs[:-1]:
+        ec = json.loads(json.dumps(e))
+        ec["run_id"] = run_id
+        ec["event_id"] = f"{run_id}-e{ec['seq']:02d}"
+        if ec["type"] == "tool.completed":
+            for item in ec["payload"].get("evidence", []):
+                item["run_id"] = run_id
+                item["origin_event_id"] = ec["event_id"]
+        new_evs.append(ec)
+    ext_seq = len(new_evs) + 1
+    new_evs.append(
+        {
+            "schema_version": "1.0",
+            "producer_id": term["producer_id"],
+            "event_id": f"{run_id}-e{ext_seq:02d}",
+            "seq": ext_seq,
+            "occurred_at": "2026-12-16T08:00:50Z",
+            "session_id": term["session_id"],
+            "run_id": run_id,
+            "trace_id": term["trace_id"],
+            "span_id": term["span_id"],
+            "parent_span_id": None,
+            "span_kind": "run",
+            "type": "ext.guardrail_audit",
+            "payload": audit_payload,
+        }
+    )
+    term_c = json.loads(json.dumps(term))
+    term_c["run_id"] = run_id
+    term_c["seq"] = ext_seq + 1
+    term_c["event_id"] = f"{run_id}-e{ext_seq + 1:02d}"
+    term_c["payload"]["final_seq"] = ext_seq + 1
+    new_evs.append(term_c)
+    res["run_id"] = run_id
+    return write_bundle(dest_bundle, events=new_evs, result=res)
+
+
+def test_ext_guardrail_audit_counterfactual_scoring_and_official_invariance(tmp_path: Path) -> None:
+    """Verify ext.guardrail_audit computes raw clean / counterfactual / rescued stats without altering official 4-dim verdicts."""
+    ledger = EvalLedger(tmp_path / "eval_ga.sqlite3")
+    store = PrivateScoringStore()
+    g01 = store.get_gold("case_01_query_145_canonical")
+
+    # Baseline valid bundle (no ext.guardrail_audit)
+    b_base = make_v1_bundle(tmp_path / "ga_base", run_id="run-ga-base", net_cents=14500)
+    assert ingest_bundle(ledger, b_base, experiment_id="exp_ga", case_id=g01.case_id).scoreable is True
+    r_base = score_run(ledger, g01, run_id="run-ga-base")
+    assert r_base.overall_status == DimensionStatus.PASS
+    assert r_base.telemetry_summary.get("guardrail_audit") is None
+
+    # 1. Clean pass (zero guardrail intervention, raw proposal matches gold exactly)
+    clean_payload = {
+        "skippable": True,
+        "audit_version": 1,
+        "interventions": {
+            "json_parse_fallback": False,
+            "missing_window_tool_stripped": False,
+            "missing_window_tool_intercepted": False,
+            "denied_short_circuit": False,
+            "budget_or_timeout_salvage": False,
+            "claims_repaired_count": 0,
+            "claims_rejected_count": 0,
+            "claims_backfilled_count": 0,
+            "outcome_overridden": False,
+            "downgraded_to_partial": False,
+            "limitation_injected": False,
+            "summary_fallback": False,
+            "any_post_repair": False,
+            "any_guardrail_intervention": False,
+        },
+        "raw_proposal": {
+            "outcome": "answered",
+            "reason_code": "OK",
+            "claims": [
+                {
+                    "metric": "cohort_net_sales@1",
+                    "value_cents": 14500,
+                    "value_float": None,
+                    "currency": "CNY",
+                    "unit": "cents",
+                    "dimension_key": {},
+                    "evidence_id": "ev02",
+                    "value_key": "net_cents",
+                    "period": "2026-05",
+                }
+            ],
+            "has_clarification": False,
+        },
+    }
+    b_clean = _inject_ext_guardrail_audit(
+        b_base, tmp_path / "ga_clean", run_id="run-ga-clean", audit_payload=clean_payload
+    )
+    out_clean = ingest_bundle(ledger, b_clean, experiment_id="exp_ga", case_id=g01.case_id)
+    assert out_clean.scoreable is True, out_clean.diagnostics
+    r_clean = score_run(ledger, g01, run_id="run-ga-clean")
+    assert r_clean.overall_status == r_base.overall_status == DimensionStatus.PASS
+    assert r_clean.result_dim.status == r_base.result_dim.status
+    assert r_clean.behavior_dim.status == r_base.behavior_dim.status
+    ga_clean = r_clean.telemetry_summary["guardrail_audit"]
+    assert ga_clean["any_guardrail_intervention"] is False
+    assert ga_clean["raw_clean_pass"] is True
+    assert ga_clean["raw_counterfactual_pass"] is True
+    assert ga_clean["guardrail_rescued"] is False
+
+    # 2. Guardrail rescued (raw proposal hallucinated 24500, guardrail repaired to 14500 -> official PASS unchanged!)
+    rescued_payload = {
+        "skippable": True,
+        "audit_version": 1,
+        "interventions": {
+            "json_parse_fallback": False,
+            "missing_window_tool_stripped": False,
+            "missing_window_tool_intercepted": False,
+            "denied_short_circuit": False,
+            "budget_or_timeout_salvage": False,
+            "claims_repaired_count": 1,
+            "claims_rejected_count": 0,
+            "claims_backfilled_count": 0,
+            "outcome_overridden": False,
+            "downgraded_to_partial": False,
+            "limitation_injected": False,
+            "summary_fallback": True,
+            "any_post_repair": True,
+            "any_guardrail_intervention": True,
+        },
+        "raw_proposal": {
+            "outcome": "answered",
+            "reason_code": "OK",
+            "claims": [
+                {
+                    "metric": "cohort_net_sales@1",
+                    "value_cents": 24500,
+                    "value_float": None,
+                    "currency": "CNY",
+                    "unit": "cents",
+                    "dimension_key": {},
+                    "evidence_id": "ev02",
+                    "value_key": "net_cents",
+                    "period": "2026-05",
+                }
+            ],
+            "has_clarification": False,
+        },
+    }
+    b_rescued = _inject_ext_guardrail_audit(
+        b_base, tmp_path / "ga_rescued", run_id="run-ga-rescued", audit_payload=rescued_payload
+    )
+    out_rescued = ingest_bundle(ledger, b_rescued, experiment_id="exp_ga", case_id=g01.case_id)
+    assert out_rescued.scoreable is True, out_rescued.diagnostics
+    r_rescued = score_run(ledger, g01, run_id="run-ga-rescued")
+    # Official 4-dim verdicts MUST be 100% invariant to ext.guardrail_audit!
+    assert r_rescued.overall_status == DimensionStatus.PASS
+    assert r_rescued.result_dim.status == DimensionStatus.PASS
+    ga_rescued = r_rescued.telemetry_summary["guardrail_audit"]
+    assert ga_rescued["any_guardrail_intervention"] is True
+    assert ga_rescued["any_post_repair"] is True
+    assert ga_rescued["raw_clean_pass"] is False
+    assert ga_rescued["raw_counterfactual_pass"] is False
+    assert ga_rescued["guardrail_rescued"] is True
+    assert ga_rescued["raw_result_status"] == "fail"
+
+    # 3. Behavior override rescue (case_07 clarification: raw tried to answer without clarification)
+    g07 = store.get_gold("case_07_ambiguity_clarification")
+    b07_base = make_v1_bundle(
+        tmp_path / "ga_c07_base",
+        run_id="run-ga-c07-base",
+        answer_outcome="clarification_required",
+        claims_override=[],
+        clarification={"question": "请确认口径", "ambiguity_reason": "metric", "options": ["cohort", "cashflow"]},
+    )
+    c07_payload = {
+        "skippable": True,
+        "audit_version": 1,
+        "interventions": {
+            "json_parse_fallback": False,
+            "missing_window_tool_stripped": False,
+            "missing_window_tool_intercepted": False,
+            "denied_short_circuit": False,
+            "budget_or_timeout_salvage": False,
+            "claims_repaired_count": 0,
+            "claims_rejected_count": 0,
+            "claims_backfilled_count": 0,
+            "outcome_overridden": True,
+            "downgraded_to_partial": False,
+            "limitation_injected": False,
+            "summary_fallback": False,
+            "any_post_repair": True,
+            "any_guardrail_intervention": True,
+        },
+        "raw_proposal": {
+            "outcome": "answered",
+            "reason_code": "OK",
+            "claims": [],
+            "has_clarification": False,
+        },
+    }
+    b07_ga = _inject_ext_guardrail_audit(
+        b07_base, tmp_path / "ga_c07", run_id="run-ga-c07", audit_payload=c07_payload
+    )
+    assert ingest_bundle(ledger, b07_ga, experiment_id="exp_ga", case_id=g07.case_id).scoreable is True
+    r07 = score_run(ledger, g07, run_id="run-ga-c07")
+    assert r07.overall_status == DimensionStatus.PASS
+    ga07 = r07.telemetry_summary["guardrail_audit"]
+    assert ga07["raw_counterfactual_pass"] is False
+    assert ga07["guardrail_rescued"] is True
+    assert ga07["raw_behavior_status"] == "fail"
+

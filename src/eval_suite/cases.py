@@ -45,6 +45,30 @@ def default_gold_store_path(dataset_version: str = "dev_v1") -> Path:
     return default_repo_root() / "scoring_store" / dataset_version / "gold.json"
 
 
+def resolve_dataset_paths(
+    dataset: str | None = None,
+    *,
+    cases_path: str | Path | None = None,
+    scoring_store_path: str | Path | None = None,
+) -> tuple[Path, Path]:
+    """Resolve (cases_path, gold_path) from `--dataset` shorthand with explicit path overrides."""
+    if cases_path is not None:
+        c_path = Path(cases_path)
+    elif dataset is not None:
+        c_path = default_repo_root() / "datasets" / dataset / "cases.json"
+    else:
+        c_path = default_public_cases_path()
+
+    if scoring_store_path is not None:
+        g_path = Path(scoring_store_path)
+    elif dataset is not None:
+        g_path = default_repo_root() / "scoring_store" / dataset / "gold.json"
+    else:
+        g_path = default_gold_store_path()
+
+    return c_path, g_path
+
+
 class PublicCaseStore:
     """Read-only loader for public case prompts (safe to pass to SUT)."""
 

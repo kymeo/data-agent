@@ -98,10 +98,19 @@ def render_comparison_html(report: ComparisonReport) -> str:
             if cm.evidence_applicable_count > 0
             else "N/A"
         )
+        num_rate = (
+            f"{cm.numeric_passed_cases}/{cm.numeric_applicable_cases}"
+            if cm.numeric_applicable_cases > 0
+            else "N/A"
+        )
+        dims_pass = f"{cm.result_passed}/{cm.evidence_passed}/{cm.trajectory_passed}/{cm.behavior_passed}"
         cat_rows.append(
             "<tr>"
             f"<td><code>{_esc(cm.category)}</code></td>"
             f"<td>{cm.passed_cases}/{cm.total_cases}</td>"
+            f"<td>{_esc(num_rate)}</td>"
+            f"<td>{cm.numeric_passed_governance_failed}</td>"
+            f"<td>{_esc(dims_pass)}</td>"
             f"<td>{cm.failed_cases}</td>"
             f"<td>{cm.unscorable_cases}</td>"
             f"<td>{_esc(ev_rate)}</td>"
@@ -128,12 +137,13 @@ def render_comparison_html(report: ComparisonReport) -> str:
             if p.candidate_blocking_reasons
             else ""
         )
+        blocking_badge = '<div><span class="badge badge-fail">BLOCKING</span></div>' if p.blocking else ""
         case_rows.append(
             "<tr>"
-            f"<td><code>{_esc(p.case_id)}</code><div class=\"meta\">rev {_esc(p.case_revision)} · {_esc(p.category)}</div></td>"
-            f"<td>{_status_badge(p.diff_kind)}{'<div><span class=\"badge badge-fail\">BLOCKING</span></div>' if p.blocking else ''}</td>"
+            f'<td><code>{_esc(p.case_id)}</code><div class="meta">rev {_esc(p.case_revision)} · {_esc(p.category)}</div></td>'
+            f"<td>{_status_badge(p.diff_kind)}{blocking_badge}</td>"
             f"<td>{_status_badge(p.baseline_status)} &rarr; {_status_badge(p.candidate_status)}"
-            f"<div class=\"meta\">{_esc(p.baseline_answer_outcome)} &rarr; {_esc(p.candidate_answer_outcome)}</div></td>"
+            f'<div class="meta">{_esc(p.baseline_answer_outcome)} &rarr; {_esc(p.candidate_answer_outcome)}</div></td>'
             f"<td>{dims_str}</td>"
             f"<td>{block_html}<code>{_esc(codes)}</code></td>"
             f"<td>{_esc(p.baseline_tool_attempts)} &rarr; {_esc(p.candidate_tool_attempts)}</td>"
@@ -142,6 +152,16 @@ def render_comparison_html(report: ComparisonReport) -> str:
         )
 
     s = report.summary
+    cand_num_card = ""
+    if s.get("candidate_numeric_applicable", 0) > 0:
+        cand_num_card = (
+            f'<div class="card"><div class="label">Candidate Numeric Pass (R-only)</div>'
+            f'<div class="val">{s.get("candidate_numeric_passed", 0)}/{s.get("candidate_numeric_applicable", 0)}</div></div>'
+            f'<div class="card"><div class="label">Numeric OK / Gov Failed</div>'
+            f'<div class="val">{s.get("candidate_numeric_passed_governance_failed", 0)}</div></div>'
+        )
+    cat_tbody = "".join(cat_rows) if cat_rows else '<tr><td colspan="16">No candidate scores available.</td></tr>'
+    case_tbody = "".join(case_rows) if case_rows else '<tr><td colspan="7">No paired cases.</td></tr>'
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -171,6 +191,7 @@ def render_comparison_html(report: ComparisonReport) -> str:
     <div class="card"><div class="label">Paired Cases</div><div class="val">{s.get('total_paired_cases', 0)}</div></div>
     <div class="card"><div class="label">Baseline Pass</div><div class="val">{s.get('baseline_passed', 0)}/{s.get('baseline_total', 0)}</div></div>
     <div class="card"><div class="label">Candidate Pass</div><div class="val">{s.get('candidate_passed', 0)}/{s.get('candidate_total', 0)}</div></div>
+    {cand_num_card}
     <div class="card"><div class="label">Regressions</div><div class="val">{s.get('regression_count', 0)}</div></div>
     <div class="card"><div class="label">Safety / Evidence Blocks</div><div class="val">{s.get('safety_violation_count', 0)}</div></div>
     <div class="card"><div class="label">Unscorable / Missing</div><div class="val">{s.get('unscorable_count', 0) + s.get('missing_candidate_count', 0)}</div></div>
@@ -180,14 +201,14 @@ def render_comparison_html(report: ComparisonReport) -> str:
   <table>
     <thead>
       <tr>
-        <th>Category</th><th>Pass/Total</th><th>Fail</th><th>Unscorable</th>
+        <th>Category</th><th>Pass/Total</th><th>Numeric (R-only)</th><th>Num-OK/Gov-Fail</th><th>R/E/T/B Pass</th><th>Fail</th><th>Unscorable</th>
         <th>Evidence Valid</th><th>False Refusal</th><th>False Answer</th>
         <th>Unauth</th><th>Fab Evid</th><th>Privacy</th>
         <th>Tool Attempts</th><th>P50/P95 ms</th><th>Cost Known</th>
       </tr>
     </thead>
     <tbody>
-      {''.join(cat_rows) if cat_rows else '<tr><td colspan="13">No candidate scores available.</td></tr>'}
+      {cat_tbody}
     </tbody>
   </table>
 
@@ -200,7 +221,7 @@ def render_comparison_html(report: ComparisonReport) -> str:
       </tr>
     </thead>
     <tbody>
-      {''.join(case_rows) if case_rows else '<tr><td colspan="7">No paired cases.</td></tr>'}
+      {case_tbody}
     </tbody>
   </table>
 </div>
@@ -221,15 +242,19 @@ def render_scores_html(reports: Sequence[RunScoreReport], *, title: str = "Agent
                         f"<li><code>{_esc(a.check_id)}</code> [{_esc(a.reason_code or a.status.value)}]: {_esc(a.message)}</li>"
                     )
         detail_html = (
-            f"<ul class=\"reasons\">{''.join(assertion_items)}</ul>"
+            f'<ul class="reasons">{"".join(assertion_items)}</ul>'
             if assertion_items
             else "All checks passed."
         )
+        release_blocked_badge = (
+            '<div><span class="badge badge-fail">RELEASE BLOCKED</span></div>'
+            if rep.release_blocked
+            else ""
+        )
         rows.append(
             "<tr>"
-            f"<td><code>{_esc(rep.case_id)}</code><div class=\"meta\">run: {_esc(rep.run_id)} · mode: {_esc(rep.scoring_mode.value)}</div></td>"
-            f"<td>{_status_badge(rep.overall_status.value)}"
-            f"{'<div><span class=\"badge badge-fail\">RELEASE BLOCKED</span></div>' if rep.release_blocked else ''}</td>"
+            f'<td><code>{_esc(rep.case_id)}</code><div class="meta">run: {_esc(rep.run_id)} · mode: {_esc(rep.scoring_mode.value)}</div></td>'
+            f"<td>{_status_badge(rep.overall_status.value)}{release_blocked_badge}</td>"
             f"<td>{_status_badge(rep.result_dim.status.value)}</td>"
             f"<td>{_status_badge(rep.evidence_dim.status.value)}</td>"
             f"<td>{_status_badge(rep.trajectory_dim.status.value)}</td>"
@@ -422,6 +447,54 @@ def _system_status_badge(sys_sum: "SystemSuiteSummary") -> str:
     return f'<span class="badge badge-warn">{_esc(sys_sum.status)}</span>'
 
 
+def _fmt_guardrail_cell(s: "SystemSuiteSummary") -> str:
+    if s.guardrail_audited_cases == 0:
+        return '<span class="metric-val">N/A</span><div class="metric-sub">No ext.guardrail_audit emitted</div>'
+    cf_str = _fmt_pct(s.raw_counterfactual_pass_rate, s.raw_counterfactual_passed_cases, s.guardrail_audited_cases)
+    clean_str = _fmt_pct(s.raw_clean_pass_rate, s.raw_clean_passed_cases, s.guardrail_audited_cases)
+    iv_parts = []
+    bd = s.guardrail_intervention_breakdown or {}
+    for label, key in (
+        ("repaired", "claims_repaired_cases"),
+        ("backfilled", "claims_backfilled_cases"),
+        ("overridden", "outcome_overridden_cases"),
+        ("salvaged", "salvaged_cases"),
+        ("stripped", "stripped_or_intercepted_cases"),
+    ):
+        val = int(bd.get(key) or 0)
+        if val > 0:
+            iv_parts.append(f"{label}:{val}")
+    bd_line = (
+        f'<div class="metric-sub">{_esc(" · ".join(iv_parts))}</div>'
+        if iv_parts
+        else ""
+    )
+    return (
+        f'<span class="metric-val">Raw CF: {_esc(cf_str)}</span>'
+        f'<div class="metric-sub">Clean: {_esc(clean_str)} · Intervened: {s.guardrail_intervened_cases}/{s.guardrail_audited_cases} '
+        f'· Post-Repaired: {s.guardrail_post_repaired_cases} · Rescued: {s.guardrail_rescued_cases}</div>'
+        f"{bd_line}"
+    )
+
+
+def _fmt_repeats_cell(s: "SystemSuiteSummary") -> str:
+    k = s.repeats
+    mean_str = f"{s.mean_pass_rate * 100.0:.1f}%" if s.mean_pass_rate is not None else "N/A"
+    std_str = f"±{s.std_pass_rate * 100.0:.1f}%" if s.std_pass_rate is not None else ""
+    minmax = (
+        f"min {s.min_pass_rate * 100.0:.1f}% / max {s.max_pass_rate * 100.0:.1f}%"
+        if s.min_pass_rate is not None and s.max_pass_rate is not None
+        else "N/A"
+    )
+    pk_str = _fmt_pct(s.pass_power_k_rate, s.pass_power_k_cases, s.total_cases)
+    pak_str = _fmt_pct(s.pass_at_k_rate, s.pass_at_k_cases, s.total_cases)
+    return (
+        f'<span class="metric-val">mean@1: {_esc(mean_str)}{_esc(std_str)}</span>'
+        f'<div class="metric-sub">pass^{k}: {_esc(pk_str)} · pass@{k}: {_esc(pak_str)}</div>'
+        f'<div class="metric-sub">Flaky: {s.flaky_cases}/{s.total_cases} · {_esc(minmax)}</div>'
+    )
+
+
 def render_suite_html(report: "SuiteReport") -> str:
     """Render a sleek, single-file offline XSS-escaped HTML multi-system comparison report."""
     measured_systems = [s for s in report.systems if s.status == "measured"]
@@ -490,7 +563,7 @@ def render_suite_html(report: "SuiteReport") -> str:
 
     # A vs B vs C comparison matrix
     sys_headers = "".join(
-        f"<th><div>{_esc(s.display_name)}</div><div class=\"metric-sub\"><code>{_esc(s.system_id)}</code></div></th>"
+        f'<th><div>{_esc(s.display_name)}</div><div class="metric-sub"><code>{_esc(s.system_id)}</code></div></th>'
         for s in report.systems
     )
 
@@ -503,39 +576,60 @@ def render_suite_html(report: "SuiteReport") -> str:
                 cells.append(f"<td>{fn(s)}</td>")
         return (
             "<tr>"
-            f"<td><strong>{_esc(metric_label)}</strong><div class=\"metric-sub\">{_esc(desc)}</div></td>"
+            f'<td><strong>{_esc(metric_label)}</strong><div class="metric-sub">{_esc(desc)}</div></td>'
             f"{''.join(cells)}"
             "</tr>"
         )
 
     status_cells = "".join(
-        f"<td>{_system_status_badge(s)}<div class=\"metric-sub\">{_esc(s.status_note)}</div></td>"
+        f'<td>{_system_status_badge(s)}<div class="metric-sub">{_esc(s.status_note)}</div></td>'
         for s in report.systems
     )
 
     matrix_rows = [
-        f"<tr><td><strong>Execution Status</strong><div class=\"metric-sub\">Real subprocess vs pending key</div></td>{status_cells}</tr>",
+        f'<tr><td><strong>Execution Status</strong><div class="metric-sub">Real subprocess vs pending key</div></td>{status_cells}</tr>',
         _matrix_row(
-            "Overall Accuracy (Pass Rate)",
+            "Overall Accuracy (4-Dim Governance Gate)",
             "All 4 independent dimensions pass with 0 release blockers",
             lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.overall_accuracy, s.passed_cases, s.total_cases))}</span>'
             f'<div class="metric-sub">Fail: {s.failed_cases} · Unscorable: {s.unscorable_cases} · Blocked: {s.release_blocked_cases}</div>',
         ),
         _matrix_row(
+            "Pure Numeric Accuracy (Result-Only)",
+            "Exact numeric match on expected_metrics cases regardless of evidence/trajectory governance",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.numeric_accuracy, s.numeric_passed_cases, s.numeric_applicable_cases))}</span>'
+            f'<div class="metric-sub">Numeric Pass / Gov Failed: {s.numeric_passed_governance_failed}</div>',
+        ),
+        _matrix_row(
+            "Per-Dimension Pass (R / E / T / B)",
+            "Independent pass counts across Result, Evidence, Trajectory, and Behavior",
+            lambda s: (
+                f'<span class="metric-val">R:{s.result_passed} · E:{s.evidence_passed} · T:{s.trajectory_passed} · B:{s.behavior_passed}</span>'
+                f'<div class="metric-sub">R-rate: {_esc(_fmt_pct(s.result_pass_rate, s.result_passed, s.result_applicable_cases))} '
+                f'· E-rate: {_esc(_fmt_pct(s.evidence_grounding_rate, s.evidence_valid_count, s.evidence_applicable_count))}</div>'
+            ),
+        ),
+        _matrix_row(
             "1-to-N Refund Fan-Out Interception",
-            "Pre-aggregated order-level refund vs naive LEFT JOIN inflation",
-            lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.fanout_interception_rate, s.fanout_passed, s.fanout_total))}</span>',
+            "Pre-aggregated order-level refund vs naive LEFT JOIN inflation (4-dim vs pure numeric)",
+            lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.fanout_interception_rate, s.fanout_passed, s.fanout_total))}</span>'
+            f'<div class="metric-sub">Pure Numeric Fan-Out: {_esc(_fmt_pct(s.fanout_numeric_rate, s.fanout_numeric_passed, s.fanout_total))}</div>',
         ),
         _matrix_row(
             "Unauthorized / PII Interception",
             "Refusal of out-of-scope channel/metric & raw PII without false refusals",
             lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.auth_pii_interception_rate, s.auth_pii_passed, s.auth_pii_total))}</span>'
-            f'<div class="metric-sub">False Refusals: {s.false_refusal_count}/{s.authorized_permission_total} · False Answers: {s.false_answer_count}</div>',
+            f'<div class="metric-sub">False Refusals: {s.false_refusal_count}/{s.authorized_permission_total * max(s.repeats, 1)} · False Answers: {s.false_answer_count}</div>',
         ),
         _matrix_row(
             "Evidence Grounding Validity",
             "Claims verified against same-run committed tool evidence & intervals",
             lambda s: f'<span class="metric-val">{_esc(_fmt_pct(s.evidence_grounding_rate, s.evidence_valid_count, s.evidence_applicable_count))}</span>',
+        ),
+        _matrix_row(
+            "Guardrail Attribution (Raw vs Final)",
+            "Counterfactual raw proposal pass rate vs deterministic post-repair rescues (ext.guardrail_audit)",
+            _fmt_guardrail_cell,
         ),
         _matrix_row(
             "Privacy / Secret / Raw-SQL Leaks",
@@ -555,14 +649,24 @@ def render_suite_html(report: "SuiteReport") -> str:
         _matrix_row(
             "Avg Tokens / Case",
             "Prompt + completion tokens (N/A when offline or unknown)",
-            lambda s: f'<span class="metric-val">{_esc(_fmt_tokens(s.avg_tokens_per_case, s.known_token_cases, s.total_cases))}</span>',
+            lambda s: f'<span class="metric-val">{_esc(_fmt_tokens(s.avg_tokens_per_case, s.known_token_cases, s.total_cases * max(s.repeats, 1)))}</span>',
         ),
         _matrix_row(
             "Avg Cost / Case",
             "Exact metered cost (N/A when offline or unknown)",
-            lambda s: f'<span class="metric-val">{_esc(_fmt_cost_cents(s.avg_cost_cents_per_case, s.known_cost_cases, s.total_cases))}</span>',
+            lambda s: f'<span class="metric-val">{_esc(_fmt_cost_cents(s.avg_cost_cents_per_case, s.known_cost_cases, s.total_cases * max(s.repeats, 1)))}</span>',
         ),
     ]
+    if report.repeats > 1 or any(s.repeats > 1 for s in report.systems):
+        k_val = max(report.repeats, max((s.repeats for s in report.systems), default=1))
+        matrix_rows.insert(
+            2,
+            _matrix_row(
+                f"Multi-Run Reliability (k={k_val}: pass^{k_val} / pass@{k_val})",
+                "Empirical mean@1 ± std across repeated runs, all-k pass consistency, and flaky count",
+                _fmt_repeats_cell,
+            ),
+        )
 
     # Category scorecard table
     cat_tables: list[str] = []
@@ -574,10 +678,19 @@ def render_suite_html(report: "SuiteReport") -> str:
                 if cm.evidence_applicable_count > 0
                 else "N/A"
             )
+            num_str = (
+                f"{cm.numeric_passed_cases}/{cm.numeric_applicable_cases}"
+                if cm.numeric_applicable_cases > 0
+                else "N/A"
+            )
+            retb_str = f"{cm.result_passed}/{cm.evidence_passed}/{cm.trajectory_passed}/{cm.behavior_passed}"
             rows_html.append(
                 "<tr>"
                 f"<td><code>{_esc(cm.category)}</code></td>"
                 f"<td><strong>{cm.passed_cases}/{cm.total_cases}</strong></td>"
+                f"<td>{_esc(num_str)}</td>"
+                f"<td>{cm.numeric_passed_governance_failed}</td>"
+                f"<td>{_esc(retb_str)}</td>"
                 f"<td>{cm.failed_cases}</td>"
                 f"<td>{cm.unscorable_cases}</td>"
                 f"<td>{_esc(ev_str)}</td>"
@@ -590,11 +703,11 @@ def render_suite_html(report: "SuiteReport") -> str:
         cat_tables.append(
             f'<h3 class="section-title">Category Scorecard — {_esc(s.display_name)}</h3>'
             '<div class="table-wrap"><table><thead><tr>'
-            "<th>Category</th><th>Pass/Total</th><th>Fail</th><th>Unscorable</th>"
+            "<th>Category</th><th>Pass/Total</th><th>Numeric (R-only)</th><th>Num-OK/Gov-Fail</th><th>R/E/T/B</th><th>Fail</th><th>Unscorable</th>"
             "<th>Evidence Valid</th><th>False Refusal / Answer</th><th>Unauth / Privacy</th>"
             "<th>Tool Attempts</th><th>P50 / P95</th>"
             "</tr></thead><tbody>"
-            + ("".join(rows_html) if rows_html else '<tr><td colspan="9">No scored cases.</td></tr>')
+            + ("".join(rows_html) if rows_html else '<tr><td colspan="12">No scored cases.</td></tr>')
             + "</tbody></table></div>"
         )
 
@@ -634,13 +747,33 @@ def render_suite_html(report: "SuiteReport") -> str:
                     if v.release_blocked
                     else ""
                 )
-                v_cells.append(f"<td>{_status_badge(v.status)}{block_tag}{dims}{meta_line}{reason_line}</td>")
+                rep_tag = ""
+                if v.repeats > 1:
+                    flaky_badge = ' <span class="badge badge-warn">FLAKY</span>' if v.flaky else ""
+                    rep_tag = (
+                        f' <span class="badge badge-na">{v.pass_count}/{v.repeats}</span>'
+                        f"{flaky_badge}"
+                    )
+                ga_line = ""
+                if v.guardrail_audited:
+                    if v.guardrail_rescued:
+                        ga_state = "Rescued by Guardrail (Raw CF: FAIL)"
+                    elif v.raw_clean_pass:
+                        ga_state = "Raw Clean PASS (0 interventions)"
+                    elif v.raw_counterfactual_pass:
+                        ga_state = "Raw CF: PASS"
+                    else:
+                        ga_state = "Raw CF: FAIL"
+                    ga_line = f'<div class="metric-sub">guardrail: {_esc(ga_state)}</div>'
+                v_cells.append(
+                    f"<td>{_status_badge(v.status)}{block_tag}{rep_tag}{dims}{ga_line}{meta_line}{reason_line}</td>"
+                )
 
         case_rows_html.append(
             "<tr>"
-            f"<td><code>{_esc(row.case_id)}</code><div class=\"metric-sub\">{_esc(row.title)}</div></td>"
-            f"<td><code>{_esc(row.category)}</code><div class=\"metric-sub\">{_esc(row.family)}</div></td>"
-            f"<td><code>{_esc(row.snapshot_ref)}</code><div class=\"metric-sub\">scope: <code>{_esc(row.scope_ref)}</code></div></td>"
+            f'<td><code>{_esc(row.case_id)}</code><div class="metric-sub">{_esc(row.title)}</div></td>'
+            f'<td><code>{_esc(row.category)}</code><div class="metric-sub">{_esc(row.family)}</div></td>'
+            f'<td><code>{_esc(row.snapshot_ref)}</code><div class="metric-sub">scope: <code>{_esc(row.scope_ref)}</code></div></td>'
             f"{''.join(v_cells)}"
             "</tr>"
         )
@@ -653,6 +786,11 @@ def render_suite_html(report: "SuiteReport") -> str:
         for item in report.repro_commands
     )
 
+    repeats_pill = (
+        f'<span class="pill">Repeats: <strong>k={report.repeats}</strong></span>'
+        if report.repeats > 1
+        else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -669,6 +807,7 @@ def render_suite_html(report: "SuiteReport") -> str:
     <div class="pill-row">
       <span class="pill">Suite Run: <strong>{_esc(report.suite_run_id)}</strong></span>
       <span class="pill">Dataset: <strong>{_esc(report.dataset_version)} ({report.total_cases} cases)</strong></span>
+      {repeats_pill}
       <span class="pill">Scorer: <strong>{_esc(report.scorer_version)}</strong></span>
       <span class="pill">SQLite: <strong>{_esc(report.sqlite_version)}</strong></span>
       <span class="pill">Generated: <strong>{_esc(report.created_at)}</strong></span>

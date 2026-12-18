@@ -426,6 +426,14 @@ class CategoryMetrics(BaseModel):
     duration_p50_ms: float | None = None
     duration_p95_ms: float | None = None
     known_cost_cases: int = 0
+    numeric_applicable_cases: int = 0
+    numeric_passed_cases: int = 0
+    numeric_accuracy: float | None = None
+    numeric_passed_governance_failed: int = 0
+    result_passed: int = 0
+    evidence_passed: int = 0
+    trajectory_passed: int = 0
+    behavior_passed: int = 0
 
 
 class ComparisonReport(BaseModel):

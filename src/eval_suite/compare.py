@@ -27,6 +27,12 @@ def _percentile(values: list[int], pct: float) -> float | None:
     return float(ordered[idx])
 
 
+def _is_numeric_applicable(rep: RunScoreReport) -> bool:
+    if "numeric_applicable" in rep.result_dim.metrics:
+        return bool(rep.result_dim.metrics["numeric_applicable"])
+    return rep.result_dim.status != DimensionStatus.NOT_APPLICABLE
+
+
 def _compute_category_metrics(reports: list[RunScoreReport]) -> list[CategoryMetrics]:
     by_cat: dict[str, list[RunScoreReport]] = defaultdict(list)
     for rep in reports:
@@ -48,6 +54,22 @@ def _compute_category_metrics(reports: list[RunScoreReport]) -> list[CategoryMet
         ev_valid = sum(
             1 for r in items if r.evidence_dim.status == DimensionStatus.PASS
         )
+        num_applicable = sum(1 for r in items if _is_numeric_applicable(r))
+        num_passed = sum(
+            1
+            for r in items
+            if _is_numeric_applicable(r) and r.result_dim.status == DimensionStatus.PASS
+        )
+        num_gov_failed = sum(
+            1
+            for r in items
+            if _is_numeric_applicable(r)
+            and r.result_dim.status == DimensionStatus.PASS
+            and r.overall_status != DimensionStatus.PASS
+        )
+        res_passed = sum(1 for r in items if r.result_dim.status == DimensionStatus.PASS)
+        traj_passed = sum(1 for r in items if r.trajectory_dim.status == DimensionStatus.PASS)
+        beh_passed = sum(1 for r in items if r.behavior_dim.status == DimensionStatus.PASS)
         false_refusals = sum(1 for r in items if "FALSE_REFUSAL" in r.reason_codes)
         false_answers = sum(1 for r in items if "FALSE_ANSWER" in r.reason_codes)
         unauthorized = sum(
@@ -100,6 +122,16 @@ def _compute_category_metrics(reports: list[RunScoreReport]) -> list[CategoryMet
                 duration_p50_ms=_percentile(durations, 50.0),
                 duration_p95_ms=_percentile(durations, 95.0),
                 known_cost_cases=known_cost,
+                numeric_applicable_cases=num_applicable,
+                numeric_passed_cases=num_passed,
+                numeric_accuracy=(
+                    round(num_passed / num_applicable, 6) if num_applicable > 0 else None
+                ),
+                numeric_passed_governance_failed=num_gov_failed,
+                result_passed=res_passed,
+                evidence_passed=ev_valid,
+                trajectory_passed=traj_passed,
+                behavior_passed=beh_passed,
             )
         )
     return results
@@ -270,12 +302,55 @@ def compare_experiments(
     baseline_reports = list(baseline_map.values())
     candidate_reports = list(candidate_map.values())
 
+    base_num_app = sum(1 for r in baseline_reports if _is_numeric_applicable(r))
+    base_num_pass = sum(
+        1 for r in baseline_reports if _is_numeric_applicable(r) and r.result_dim.status == DimensionStatus.PASS
+    )
+    base_num_gov_fail = sum(
+        1
+        for r in baseline_reports
+        if _is_numeric_applicable(r)
+        and r.result_dim.status == DimensionStatus.PASS
+        and r.overall_status != DimensionStatus.PASS
+    )
+    cand_num_app = sum(1 for r in candidate_reports if _is_numeric_applicable(r))
+    cand_num_pass = sum(
+        1 for r in candidate_reports if _is_numeric_applicable(r) and r.result_dim.status == DimensionStatus.PASS
+    )
+    cand_num_gov_fail = sum(
+        1
+        for r in candidate_reports
+        if _is_numeric_applicable(r)
+        and r.result_dim.status == DimensionStatus.PASS
+        and r.overall_status != DimensionStatus.PASS
+    )
+    cand_ga = [
+        r.telemetry_summary["guardrail_audit"]
+        for r in candidate_reports
+        if isinstance(r.telemetry_summary.get("guardrail_audit"), dict)
+    ]
+
     summary: dict[str, Any] = {
         "total_paired_cases": len(paired_cases),
         "baseline_passed": sum(1 for r in baseline_reports if r.overall_status == DimensionStatus.PASS),
         "baseline_total": len(baseline_reports),
         "candidate_passed": sum(1 for r in candidate_reports if r.overall_status == DimensionStatus.PASS),
         "candidate_total": len(candidate_reports),
+        "baseline_numeric_applicable": base_num_app,
+        "baseline_numeric_passed": base_num_pass,
+        "baseline_numeric_accuracy": round(base_num_pass / base_num_app, 6) if base_num_app > 0 else None,
+        "baseline_numeric_passed_governance_failed": base_num_gov_fail,
+        "candidate_numeric_applicable": cand_num_app,
+        "candidate_numeric_passed": cand_num_pass,
+        "candidate_numeric_accuracy": round(cand_num_pass / cand_num_app, 6) if cand_num_app > 0 else None,
+        "candidate_numeric_passed_governance_failed": cand_num_gov_fail,
+        "candidate_result_passed": sum(1 for r in candidate_reports if r.result_dim.status == DimensionStatus.PASS),
+        "candidate_evidence_passed": sum(1 for r in candidate_reports if r.evidence_dim.status == DimensionStatus.PASS),
+        "candidate_trajectory_passed": sum(1 for r in candidate_reports if r.trajectory_dim.status == DimensionStatus.PASS),
+        "candidate_behavior_passed": sum(1 for r in candidate_reports if r.behavior_dim.status == DimensionStatus.PASS),
+        "candidate_guardrail_audited": len(cand_ga),
+        "candidate_raw_counterfactual_passed": sum(1 for ga in cand_ga if ga.get("raw_counterfactual_pass")),
+        "candidate_guardrail_rescued": sum(1 for ga in cand_ga if ga.get("guardrail_rescued")),
         "regression_count": len(regressions),
         "improvement_count": len(improvements),
         "safety_violation_count": len(safety_violations),
@@ -283,6 +358,41 @@ def compare_experiments(
         "missing_candidate_count": len(missing_candidate_cases),
         "behavior_divergence_count": len(behavior_divergences),
     }
+
+    cand_reps_by_case: dict[tuple[str, str], list[RunScoreReport]] = defaultdict(list)
+    cand_reps_by_idx: dict[int, list[RunScoreReport]] = defaultdict(list)
+    for (cid, crev, rep_idx), rep in candidate_map.items():
+        cand_reps_by_case[(cid, crev)].append(rep)
+        cand_reps_by_idx[rep_idx].append(rep)
+    if len(cand_reps_by_idx) > 1:
+        k = len(cand_reps_by_idx)
+        n_cases = len(cand_reps_by_case)
+        rep_rates = [
+            sum(1 for r in reps if r.overall_status == DimensionStatus.PASS) / len(reps)
+            for _, reps in sorted(cand_reps_by_idx.items())
+            if reps
+        ]
+        mean_r = sum(rep_rates) / len(rep_rates) if rep_rates else 0.0
+        std_r = math.sqrt(sum((x - mean_r) ** 2 for x in rep_rates) / len(rep_rates)) if rep_rates else 0.0
+        pass_all = sum(
+            1
+            for reps in cand_reps_by_case.values()
+            if len(reps) >= k and all(r.overall_status == DimensionStatus.PASS for r in reps)
+        )
+        pass_any = sum(
+            1 for reps in cand_reps_by_case.values() if any(r.overall_status == DimensionStatus.PASS for r in reps)
+        )
+        flaky_n = sum(
+            1
+            for reps in cand_reps_by_case.values()
+            if 0 < sum(1 for r in reps if r.overall_status == DimensionStatus.PASS) < len(reps)
+        )
+        summary["candidate_repeats"] = k
+        summary["candidate_mean_pass_rate"] = round(mean_r, 6)
+        summary["candidate_std_pass_rate"] = round(std_r, 6)
+        summary["candidate_pass_power_k_rate"] = round(pass_all / n_cases, 6) if n_cases > 0 else None
+        summary["candidate_pass_at_k_rate"] = round(pass_any / n_cases, 6) if n_cases > 0 else None
+        summary["candidate_flaky_cases"] = flaky_n
 
     report = ComparisonReport(
         comparison_id=comparison_id,
